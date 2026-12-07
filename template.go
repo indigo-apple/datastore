@@ -1,0 +1,219 @@
+package datastore
+
+import (
+	"bytes"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+	"text/template"
+)
+
+// sqlTemplate 是编译好的 SQL 模板。每个 DataSet 一份，持有自己的排序白名单。
+type sqlTemplate struct {
+	tmpl      *template.Template
+	whitelist map[string]string
+}
+
+// compileSQLTemplate 解析 SQL 模板。
+// 模板只允许两种函数：
+//   - hasKey . "name" —— 判断参数键是否存在（用于 limit=0 这类 falsy 值）
+//   - order "key"     —— 排序白名单查表，未命中直接报 ErrParamInvalid
+func compileSQLTemplate(name, text string, whitelist map[string]string) (*sqlTemplate, error) {
+	funcs := template.FuncMap{
+		"hasKey": func(p Params, k string) bool {
+			v, ok := p[k]
+			return ok && v != nil
+		},
+		"order": func(v any) (string, error) {
+			key := fmt.Sprint(v)
+			sql, ok := whitelist[key]
+			if !ok {
+				return "", fmt.Errorf("%w: 排序键 %q 不在白名单（可用: %s）",
+					ErrParamInvalid, key, strings.Join(sortedKeys(whitelist), ", "))
+			}
+			return sql, nil
+		},
+	}
+	t, err := template.New(name).Funcs(funcs).Option("missingkey=zero").Parse(text)
+	if err != nil {
+		return nil, fmt.Errorf("%w: SQL 模板语法错误: %v", ErrConfig, err)
+	}
+	return &sqlTemplate{tmpl: t, whitelist: whitelist}, nil
+}
+
+func (t *sqlTemplate) render(p Params) (string, error) {
+	if p == nil {
+		p = Params{}
+	}
+	var buf bytes.Buffer
+	if err := t.tmpl.Execute(&buf, p); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrParamInvalid, err)
+	}
+	return buf.String(), nil
+}
+
+// ============================ 占位符扫描 ============================
+
+// seg 是 SQL 文本的一段：text 为原文，name 非空表示这里是一个 :name 占位符。
+type seg struct {
+	text string
+	name string
+}
+
+// splitPlaceholders 扫描 SQL，找出 :name 占位符。
+// 会跳过字符串字面量（'...' "..." `...`）、行注释（-- #）、块注释（/* */）与 ::cast。
+func splitPlaceholders(q string) []seg {
+	var segs []seg
+	var sb strings.Builder
+	flush := func() {
+		if sb.Len() > 0 {
+			segs = append(segs, seg{text: sb.String()})
+			sb.Reset()
+		}
+	}
+	n := len(q)
+	for i := 0; i < n; {
+		c := q[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			qc := c
+			start := i
+			i++
+			for i < n {
+				if q[i] == '\\' && qc != '`' {
+					i += 2
+					continue
+				}
+				if q[i] == qc {
+					if qc != '`' && i+1 < n && q[i+1] == qc { // '' 转义
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			sb.WriteString(q[start:min(i, n)])
+		case c == '-' && i+1 < n && q[i+1] == '-':
+			j := strings.IndexByte(q[i:], '\n')
+			if j < 0 {
+				j = n - i
+			}
+			sb.WriteString(q[i : i+j])
+			i += j
+		case c == '#':
+			j := strings.IndexByte(q[i:], '\n')
+			if j < 0 {
+				j = n - i
+			}
+			sb.WriteString(q[i : i+j])
+			i += j
+		case c == '/' && i+1 < n && q[i+1] == '*':
+			j := strings.Index(q[i+2:], "*/")
+			if j < 0 {
+				sb.WriteString(q[i:])
+				i = n
+			} else {
+				j += i + 4
+				sb.WriteString(q[i:j])
+				i = j
+			}
+		case c == ':' && i+1 < n && q[i+1] == ':':
+			sb.WriteString("::")
+			i += 2
+		case c == ':' && i+1 < n && isIdentStart(q[i+1]):
+			j := i + 2
+			for j < n && isIdentPart(q[j]) {
+				j++
+			}
+			flush()
+			segs = append(segs, seg{name: q[i+1 : j]})
+			i = j
+		default:
+			sb.WriteByte(c)
+			i++
+		}
+	}
+	flush()
+	return segs
+}
+
+func isIdentStart(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isIdentPart(b byte) bool {
+	return isIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+// bindSQL 把 :name 占位符替换成 ?，并把参数按出现顺序展开。
+//   - 普通值     → 1 个 ?
+//   - slice/数组 → n 个 ?（IN 列表）
+//   - 空列表     → NULL（IN (NULL)，不报错，返回空结果）
+//   - 缺失 / nil → ErrParamMissing，并提示用 {{if .name}} 包裹
+func bindSQL(segs []seg, p Params, dataset string) (string, []any, error) {
+	var sb strings.Builder
+	args := make([]any, 0, 8)
+	for _, s := range segs {
+		if s.name == "" {
+			sb.WriteString(s.text)
+			continue
+		}
+		v, ok := p[s.name]
+		if !ok || v == nil {
+			return "", nil, errfWrap(ErrParamMissing, "query", dataset, "",
+				"占位符 :%s 没有对应参数；若该条件可选，请用 {{if .%s}} 包裹", s.name, s.name)
+		}
+		if vals, isList := asList(v); isList {
+			if len(vals) == 0 {
+				sb.WriteString("NULL")
+				continue
+			}
+			sb.WriteString(strings.TrimSuffix(strings.Repeat("?,", len(vals)), ","))
+			args = append(args, vals...)
+			continue
+		}
+		sb.WriteString("?")
+		args = append(args, v)
+	}
+	return sb.String(), args, nil
+}
+
+// asList 判断是否为可展开列表（排除 string/[]byte）。
+func asList(v any) ([]any, bool) {
+	switch x := v.(type) {
+	case []byte:
+		return nil, false
+	case string:
+		return nil, false
+	case []any:
+		return x, true
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return nil, false
+	}
+	out := make([]any, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out, true
+}
+
+func sortedKeys(m map[string]string) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

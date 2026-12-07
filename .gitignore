@@ -1,0 +1,8 @@
+# build/test artifacts
+*.test
+*.out
+coverage.*
+
+.DS_Store
+.idea/
+.vscode/
