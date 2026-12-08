@@ -219,7 +219,7 @@ func (e *Engine) Query(ctx context.Context, name string, p Params) (Cursor, erro
 		qctx, cancel = context.WithTimeout(ctx, d.Timeout)
 	}
 
-	cur, err := ref.impl.Query(qctx, d, p)
+	cur, err := openQuery(qctx, ref.impl, d, p)
 	if err != nil {
 		if cancel != nil {
 			cancel()
@@ -228,7 +228,6 @@ func (e *Engine) Query(ctx context.Context, name string, p Params) (Cursor, erro
 		e.hooks.query(QueryEvent{DataSet: name, Source: d.Source, Rows: 0, Dur: time.Since(start), Rev: rt.rev, Err: err})
 		return nil, err
 	}
-	cur = d.Nest.Nest(cur) // 声明了 nest 就把扁平行折叠成嵌套结构
 	return &observedCursor{
 		Cursor: cur,
 		e:      e,
@@ -238,7 +237,9 @@ func (e *Engine) Query(ctx context.Context, name string, p Params) (Cursor, erro
 			Source:  d.Source,
 			Rev:     rt.rev,
 		},
-		start: start,
+		start:   start,
+		max:     d.MaxRows,
+		overrun: d.Overflow,
 	}, nil
 }
 
@@ -292,20 +293,84 @@ func (e *Engine) QuerySpec(ctx context.Context, d DataSetSpec, p Params) (Cursor
 	if def.Timeout > 0 {
 		qctx, cancel = context.WithTimeout(ctx, def.Timeout)
 	}
-	cur, err := ref.impl.Query(qctx, def, p)
+	cur, err := openQuery(qctx, ref.impl, def, p)
 	if err != nil {
 		if cancel != nil {
 			cancel()
 		}
 		return nil, err
 	}
-	return &testCursor{Cursor: def.Nest.Nest(cur), cancel: cancel}, nil
+	return &testCursor{Cursor: cur, cancel: cancel, max: def.MaxRows, overrun: def.Overflow}, nil
+}
+
+// openQuery 执行一次查询，并按 dataset 的声明套上 nest 折叠、分页信息与行数上限。
+//
+// 顺序很重要：先 nest（折叠要读完整个游标），再套分页信息（总数是外部算出来的），
+// 最后交给 observedCursor 做行数上限与钩子。
+func openQuery(ctx context.Context, impl core.Driver, d *core.DataSet, p core.Params) (core.Cursor, error) {
+	var (
+		total    int64
+		hasTotal bool
+	)
+	// 先数总数：数据集变了也只影响这一次翻页，比先取数据再数更符合「先给出总数」的直觉。
+	if d.Paging.Count != core.CountOff {
+		cq, ok := impl.(core.CountQuerier)
+		if !ok {
+			return nil, core.ErrfWrap(ErrConfig, "query", d.Name, d.Source,
+				"数据源类型 %s 不支持 paging.count，请去掉该项或改用 sql 类数据源", impl.Type())
+		}
+		n, err := cq.QueryCount(ctx, d, p)
+		if err != nil {
+			return nil, err
+		}
+		total, hasTotal = n, true
+	}
+	cur, err := impl.Query(ctx, d, p)
+	if err != nil {
+		return nil, err
+	}
+	cur = d.Nest.Nest(cur) // 声明了 nest 就把扁平行折叠成嵌套结构
+	if d.Paging.Enabled() {
+		limit, offset := d.ResolvePaging(p)
+		cur = core.NewPagedCursor(cur, total, hasTotal, limit, offset)
+	}
+	return cur, nil
 }
 
 // testCursor 在 Close 时释放试跑用的超时 context。
 type testCursor struct {
 	Cursor
-	cancel context.CancelFunc
+	cancel  context.CancelFunc
+	max     int
+	overrun core.OverflowMode
+	n       int
+	err     error
+}
+
+func (c *testCursor) Next() bool {
+	if c.err != nil {
+		return false
+	}
+	if c.max > 0 && c.n >= c.max {
+		if c.overrun == core.OverflowError {
+			c.err = core.ErrfWrap(ErrTooManyRows, "query", "", "",
+				"结果超过 max_rows=%d", c.max)
+		}
+		return false
+	}
+	if !c.Cursor.Next() {
+		return false
+	}
+	c.n++
+	return true
+}
+
+// Err 优先返回本地错误（超 max_rows），否则透传内部游标。
+func (c *testCursor) Err() error {
+	if c.err != nil {
+		return c.err
+	}
+	return c.Cursor.Err()
 }
 
 func (c *testCursor) Close() error {
@@ -316,23 +381,80 @@ func (c *testCursor) Close() error {
 	return c.Cursor.Close()
 }
 
+// Total / Paging / HasMore 透传给内部分页游标（没有声明 paging 时 has=false）。
+func (c *testCursor) Total() (int64, bool) {
+	if pc, ok := c.Cursor.(core.PagedCursor); ok {
+		return pc.Total()
+	}
+	return 0, false
+}
+
+func (c *testCursor) Paging() (int, int) {
+	if pc, ok := c.Cursor.(core.PagedCursor); ok {
+		return pc.Paging()
+	}
+	return 0, 0
+}
+
+func (c *testCursor) HasMore() bool {
+	if pc, ok := c.Cursor.(core.PagedCursor); ok {
+		return pc.HasMore()
+	}
+	return false
+}
+
 // observedCursor 在遍历结束 / Close 时触发 OnQuery。
 type observedCursor struct {
 	Cursor
-	e      *Engine
-	cancel context.CancelFunc
-	ev     QueryEvent
-	start  time.Time
-	n      int
-	once   sync.Once
+	e       *Engine
+	cancel  context.CancelFunc
+	ev      QueryEvent
+	start   time.Time
+	n       int
+	max     int
+	overrun core.OverflowMode
+	once    sync.Once
 }
 
 func (c *observedCursor) Next() bool {
+	// max_rows 是硬上限：SQL 源以前根本没有这道闸（HTTP 源才有），
+	// 一条 SELECT * 就能把内存打满。超出时按 overrun 决定截断还是报错。
+	if c.max > 0 && c.n >= c.max {
+		if c.overrun == core.OverflowError {
+			c.finish(core.ErrfWrap(ErrTooManyRows, "query", c.ev.DataSet, c.ev.Source,
+				"结果超过 max_rows=%d（调大 max_rows 或改成 overrun=truncate）", c.max))
+			return false
+		}
+		c.finish(nil)
+		return false
+	}
 	if c.Cursor.Next() {
 		c.n++
 		return true
 	}
 	c.finish(c.Cursor.Err())
+	return false
+}
+
+// Total / Paging / HasMore 透传内部分页游标；未声明 paging 时 Total 返回 false。
+func (c *observedCursor) Total() (int64, bool) {
+	if pc, ok := c.Cursor.(core.PagedCursor); ok {
+		return pc.Total()
+	}
+	return 0, false
+}
+
+func (c *observedCursor) Paging() (int, int) {
+	if pc, ok := c.Cursor.(core.PagedCursor); ok {
+		return pc.Paging()
+	}
+	return 0, 0
+}
+
+func (c *observedCursor) HasMore() bool {
+	if pc, ok := c.Cursor.(core.PagedCursor); ok {
+		return pc.HasMore()
+	}
 	return false
 }
 

@@ -55,6 +55,8 @@ type DataSet struct {
 	Pager    Pager
 	// Nest 非空时，游标吐的是折叠后的嵌套行（见 nest.go）。
 	Nest *NestSpec
+	// Paging 非零时，SQL 查询带分页与总数统计（见 sqlpaging.go）。
+	Paging SQLPaging
 }
 
 // NewDataSet 构造一个带默认值的 DataSet。
@@ -111,6 +113,25 @@ func (d *DataSet) Compile() error {
 			return fmt.Errorf("dataset %s: %w", d.Name, err)
 		}
 		d.tmpl = t
+		if d.Paging.Mode == PagingAuto && hasTrailingLimit(d.SQLText) {
+			return fmt.Errorf("%w: dataset %q 声明了 paging.mode=auto，但 SQL 自己已经带了 LIMIT；"+
+				"要么删掉 SQL 里的 LIMIT，要么把 mode 改成 sql 自己写", ErrConfig, d.Name)
+		}
+		// 硬编码的 LIMIT 无法在计数时裁掉：count 数的是「这条 SQL 返回多少行」，
+		// 而 SQL 自己写死 LIMIT 10 的话，无论命中多少条都只数出 10。
+		// 想统计真实命中数就用参数化写法，让引擎在 count 时把参数摘掉。
+		if d.Paging.Count != CountOff && hasTrailingLiteralLimit(d.SQLText) {
+			return fmt.Errorf("%w: dataset %q 的 SQL 里写死了 LIMIT 数字，count 只能数到被截断后的行数；"+
+				"请改成 {{if hasKey . \"limit\"}} LIMIT :limit OFFSET :offset {{end}}，"+
+				"或者把 paging.count 设为 none 只做分页", ErrConfig, d.Name)
+		}
+		if d.Paging.Count == CountSQL {
+			ct, err := CompileSQLTemplate(d.Name+"#count", d.Paging.CountSQL, d.Whitelist)
+			if err != nil {
+				return fmt.Errorf("dataset %s 的 count_sql: %w", d.Name, err)
+			}
+			d.Paging.countTmpl = ct
+		}
 	case HTTPQuery:
 		if d.Path == "" {
 			return fmt.Errorf("%w: DataSet %q HTTP path 为空", ErrConfig, d.Name)
@@ -124,6 +145,9 @@ func (d *DataSet) Compile() error {
 		return fmt.Errorf("%w: DataSet %q 没有取数定义（SQL 或 Endpoint）", ErrConfig, d.Name)
 	}
 
+	if err := d.Paging.Spec().Validate(d.Name, d.Source, d.Kind, d.Nest); err != nil {
+		return err
+	}
 	for name, decl := range d.Decls {
 		if name == "" {
 			return fmt.Errorf("%w: DataSet %q 参数名为空", ErrConfig, d.Name)
@@ -225,11 +249,24 @@ func (d *DataSet) BuildSQLStyle(p Params, style PlaceholderStyle) (query string,
 	if err != nil {
 		return "", nil, nil, err
 	}
+	// 分页参数注入：必须在渲染前写进 eff，否则 {{if hasKey . "limit"}} 判断不到。
+	// 注意 count 查询走的是 BuildCountSQLStyle，那里会用 StripParams 去掉它们。
+	if d.Paging.Mode != PagingOff {
+		d.Paging.Inject(eff)
+		effective = nonNilKeys(eff)
+	}
 	text, err := d.tmpl.Render(eff)
 	if err != nil {
 		return "", nil, nil, Errf(ErrParamInvalid, "query", d.Name, d.Source, err)
 	}
 	text = strings.TrimSpace(text)
+	if d.Paging.Mode == PagingAuto {
+		if d.Paging.Unit == PagingGroup {
+			text = groupPagedSQL(text, d.Nest.Key, d.Paging)
+		} else {
+			text = autoPagedSQL(text, d.Paging)
+		}
+	}
 	segs := SplitPlaceholders(text)
 
 	if d.Strict {
@@ -271,6 +308,7 @@ type DataSetInfo struct {
 	Timeout  string   `json:"timeout"`
 	Strict   bool     `json:"strict"`
 	Pager    string   `json:"pager,omitempty"`
+	Paging   string   `json:"paging,omitempty"`
 	SQL      string   `json:"sql,omitempty"`
 	Path     string   `json:"path,omitempty"`
 	QueryTpl string   `json:"query_tpl,omitempty"`
@@ -318,6 +356,7 @@ func (d *DataSet) Info(rev int64) DataSetInfo {
 		Timeout:  d.Timeout.String(),
 		Strict:   d.Strict,
 		Pager:    d.Pager.String(),
+		Paging:   pagingDesc(d.Paging),
 		SQL:      d.SQLText,
 		Path:     d.Path,
 		QueryTpl: d.QueryTpl,
@@ -363,6 +402,7 @@ func (d *DataSet) Spec() DataSetSpec {
 		out.Columns = append(out.Columns, cs)
 	}
 	out.Nest = d.Nest
+	out.Paging = d.Paging.Spec()
 	names := make([]string, 0, len(d.Decls))
 	for n := range d.Decls {
 		names = append(names, n)
@@ -392,6 +432,23 @@ func (d *DataSet) Spec() DataSetSpec {
 		out.Params = append(out.Params, ps)
 	}
 	return out
+}
+
+// pagingDesc 生成分页的可读描述，如 "auto/count=auto limit<=500"。
+func pagingDesc(p SQLPaging) string {
+	if p.IsZero() {
+		return ""
+	}
+	parts := []string{p.Mode.String()}
+	if p.Count != CountOff {
+		parts = append(parts, "count="+p.Count.String())
+	}
+	max := p.MaxLimit
+	if max <= 0 {
+		max = DefaultMaxLimit
+	}
+	parts = append(parts, fmt.Sprintf("limit<=%d", max))
+	return strings.Join(parts, " ")
 }
 
 // SortStrings 插入排序（小切片，避免再引 sort）。
@@ -430,4 +487,55 @@ func coerceParamValue(v any, k Kind) (any, bool) {
 		return cv, true
 	}
 	return nil, false
+}
+
+// ============================ 分页与计数 SQL ============================
+
+// BuildCountSQLStyle 构建总数查询（未声明 count 时返回空串）。
+//
+// 与 BuildSQL 的关键差别：这里用 StripParams 去掉了 limit / offset，
+// 再把参数交给渲染，所以 mode=sql 下用户写的
+//
+//	{{if hasKey . "limit"}} LIMIT :limit OFFSET :offset {{end}}
+//
+// 在计数时会自动裁掉，数出来的是全量总数而不是当页行数。
+func (d *DataSet) BuildCountSQLStyle(p Params, style PlaceholderStyle) (string, []any, error) {
+	if d.Paging.Count == CountOff {
+		return "", nil, nil
+	}
+	eff, _, err := d.Prepare(p)
+	if err != nil {
+		return "", nil, err
+	}
+	// 计数时把 limit 换成极大值、offset 归零（见 CountParams 注释）：
+	// 这样「{{if}} 包裹」和「直接写 LIMIT :limit」两种写法都能数到全量。
+	eff = d.Paging.CountParams(eff)
+
+	var text string
+	switch d.Paging.Count {
+	case CountSQL:
+		if d.Paging.countTmpl == nil {
+			return "", nil, Errf(ErrConfig, "query", d.Name, d.Source, fmt.Errorf("count_sql 未编译"))
+		}
+		text, err = d.Paging.countTmpl.Render(eff)
+	default: // CountAuto
+		text, err = d.tmpl.Render(eff)
+		if err == nil {
+			if d.Paging.Unit == PagingGroup {
+				text = groupCountSQL(text, d.Nest.Key)
+			} else {
+				text = countAutoSQL(text)
+			}
+		}
+	}
+	if err != nil {
+		return "", nil, Errf(ErrParamInvalid, "query", d.Name, d.Source, err)
+	}
+	segs := SplitPlaceholders(strings.TrimSpace(text))
+	return BindSQLStyle(segs, eff, d.Name+"#count", style)
+}
+
+// ResolvePaging 返回本次入参实际生效的 limit / offset。
+func (d *DataSet) ResolvePaging(p Params) (limit, offset int) {
+	return d.Paging.Resolve(p)
 }

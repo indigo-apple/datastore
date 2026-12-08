@@ -129,6 +129,28 @@ type DataSetSpec struct {
 	// Nest 把扁平结果（JOIN 出来的笛卡尔积）折叠成嵌套结构；
 	// 声明方式见 NestSpec。留空则原样返回扁平行。
 	Nest *NestSpec `json:"nest,omitempty"`
+
+	// Paging 声明 SQL 分页与总数统计（仅 sql 类 dataset）。
+	// 留空 = 不分页、不统计，行为与旧版一致。
+	Paging *PagingSpec `json:"paging,omitempty"`
+}
+
+// PagingSpec 描述 SQL 分页与总数统计。
+//
+//	{"mode":"auto","count":"auto"}                       // 引擎自动包 LIMIT + count(*)
+//	{"mode":"sql","count":"none"}                        // SQL 里自己写 LIMIT :limit OFFSET :offset
+//	{"mode":"none","count":"sql","count_sql":"SELECT count(*) FROM ..."}  // 只要总数
+//
+// mode=auto 时 SQL 里不要再写 LIMIT（引擎会包一层，重复限制虽然不报错但语义混乱）。
+type PagingSpec struct {
+	Mode         string `json:"mode,omitempty"`          // none|auto|sql
+	Unit         string `json:"unit,omitempty"`          // row|group（配合 nest 时用 group）
+	LimitParam   string `json:"limit_param,omitempty"`   // 默认 limit
+	OffsetParam  string `json:"offset_param,omitempty"`  // 默认 offset
+	DefaultLimit int    `json:"default_limit,omitempty"` // 默认 20
+	MaxLimit     int    `json:"max_limit,omitempty"`     // 默认 500
+	Count        string `json:"count,omitempty"`         // none|auto|sql
+	CountSQL     string `json:"count_sql,omitempty"`     // count=sql 时必填
 }
 
 // ============================ 校验 ============================
@@ -322,8 +344,70 @@ func (d DataSetSpec) Validate() error {
 	if d.MaxRows < 0 {
 		return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "max_rows 不能为负")
 	}
+	if err := d.Paging.Validate(d.Name, d.Source, kind, d.Nest); err != nil {
+		return err
+	}
 	if err := d.Nest.Validate(d.Name, flatColumnNames(d)); err != nil {
 		return err
+	}
+	return nil
+}
+
+// Validate 校验 PagingSpec（nil 表示不分页，直接通过）。
+//
+// nest 非 nil 时还检查「分页单位」：折叠后的父对象跨页会被切断，所以必须显式
+// 声明 unit=group（按父键分页），或者干脆别同时用。
+func (p *PagingSpec) Validate(dataset, source string, kind QueryKind, nest *NestSpec) error {
+	if p == nil {
+		return nil
+	}
+	mode, err := ParseSQLPagingMode(p.Mode)
+	if err != nil {
+		return ErrfWrap(ErrConfig, "spec", dataset, source, "%v", err)
+	}
+	count, err := ParseCountMode(p.Count)
+	if err != nil {
+		return ErrfWrap(ErrConfig, "spec", dataset, source, "%v", err)
+	}
+	if mode == PagingOff && count == CountOff {
+		return nil
+	}
+	unit, err := ParsePagingUnit(p.Unit)
+	if err != nil {
+		return ErrfWrap(ErrConfig, "spec", dataset, source, "%v", err)
+	}
+	if nest != nil && !nest.IsZero() {
+		if unit != PagingGroup {
+			return ErrfWrap(ErrConfig, "spec", dataset, source,
+				"该 dataset 声明了 nest 折叠，分页必须指定 paging.unit=group（按父对象分页）；"+
+					"否则 LIMIT 会作用在 JOIN 出来的明细行上，一页可能只装到半个父对象")
+		}
+		if len(nest.Key) == 0 {
+			return ErrfWrap(ErrConfig, "spec", dataset, source,
+				"paging.unit=group 需要 nest.key 指明父对象主键")
+		}
+	} else if unit == PagingGroup {
+		return ErrfWrap(ErrConfig, "spec", dataset, source,
+			"paging.unit=group 只在声明了 nest.key 时可用（否则按行分页即可）")
+	}
+	if kind != SQLQuery {
+		return ErrfWrap(ErrConfig, "spec", dataset, source,
+			"paging 只支持 sql 类 dataset（HTTP 源请用 pager 声明分页）")
+	}
+	if p.DefaultLimit < 0 || p.MaxLimit < 0 {
+		return ErrfWrap(ErrConfig, "spec", dataset, source, "paging 的 default_limit / max_limit 不能为负")
+	}
+	if p.DefaultLimit > 0 && p.MaxLimit > 0 && p.DefaultLimit > p.MaxLimit {
+		return ErrfWrap(ErrConfig, "spec", dataset, source, "paging.default_limit 不能大于 max_limit")
+	}
+	if p.LimitParam != "" && p.LimitParam == p.OffsetParam {
+		return ErrfWrap(ErrConfig, "spec", dataset, source, "paging 的 limit_param 与 offset_param 不能同名")
+	}
+	if count == CountSQL && strings.TrimSpace(p.CountSQL) == "" {
+		return ErrfWrap(ErrConfig, "spec", dataset, source, "paging.count=sql 时必须提供 count_sql")
+	}
+	if count != CountSQL && strings.TrimSpace(p.CountSQL) != "" {
+		return ErrfWrap(ErrConfig, "spec", dataset, source, "只有 paging.count=sql 才能用 count_sql")
 	}
 	return nil
 }

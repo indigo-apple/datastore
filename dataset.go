@@ -99,6 +99,27 @@ func Nest(spec *NestSpec) DataSetOption {
 	})
 }
 
+// WithPaging 声明 SQL 分页与总数统计（零值等于不分页）。
+//
+//	ds.WithPaging(ds.AutoPaging(true))                  // 自动包 LIMIT + count(*)
+//	ds.WithPaging(core.SQLPaging{Mode: core.PagingSQL, Count: core.CountAuto,
+//	    LimitParam: "limit", OffsetParam: "offset", MaxLimit: 200})
+func WithPaging(p core.SQLPaging) DataSetOption {
+	return dsOptFunc(func(d *core.DataSet) error {
+		d.Paging = p
+		return nil
+	})
+}
+
+// AutoPaging 是常见组合的快捷方式：engine 自动分页，（可选）自动统计总数。
+func AutoPaging(count bool) core.SQLPaging {
+	p := core.SQLPaging{Mode: core.PagingAuto}
+	if count {
+		p.Count = core.CountAuto
+	}
+	return p
+}
+
 // MaxRows 是本 DataSet 单次查询返回的最大行数。
 func MaxRows(n int) DataSetOption {
 	return dsOptFunc(func(d *core.DataSet) error {

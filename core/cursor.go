@@ -163,3 +163,56 @@ func (c *emptyCursor) Err() error        { return nil }
 func (c *emptyCursor) Columns() []string { return c.names }
 func (c *emptyCursor) Close() error      { return nil }
 func (c *emptyCursor) Scan(any) error    { return errors.New("datastore: 没有数据") }
+
+// ============================ 分页游标 ============================
+
+// PagedCursor 是带分页信息的游标。
+//
+// Total() 的第二个返回值表示「本次是否真的统计了总数」：dataset 没声明
+// paging.count 时为 false，调用方据此决定要不要显示「共 N 条」。
+type PagedCursor interface {
+	Cursor
+	// Total 返回总行数；has 为 false 表示没有统计。
+	Total() (total int64, has bool)
+	// Paging 返回本次生效的 limit / offset。
+	Paging() (limit, offset int)
+	// HasMore 表示按 offset+len(page) 是否还有下一页（无总数时按「返回行数==limit」推断）。
+	HasMore() bool
+}
+
+// pagedCursor 给普通游标挂上分页信息。
+type pagedCursor struct {
+	Cursor
+	total    int64
+	hasTotal bool
+	limit    int
+	offset   int
+	rows     int
+}
+
+// NewPagedCursor 用分页信息包装一个游标。
+func NewPagedCursor(src Cursor, total int64, hasTotal bool, limit, offset int) PagedCursor {
+	return &pagedCursor{Cursor: src, total: total, hasTotal: hasTotal, limit: limit, offset: offset}
+}
+
+func (c *pagedCursor) Next() bool {
+	if !c.Cursor.Next() {
+		return false
+	}
+	c.rows++
+	return true
+}
+
+func (c *pagedCursor) Total() (int64, bool) { return c.total, c.hasTotal }
+func (c *pagedCursor) Paging() (int, int)   { return c.limit, c.offset }
+
+// HasMore 判断还有没有下一页。
+//
+// 有总数时按 offset+limit 判断（与「是否已经读完本页」无关，调用方还没开始
+// Next() 也能立刻拿到正确答案）；没有总数时只能按「本页是否写满」推断。
+func (c *pagedCursor) HasMore() bool {
+	if c.hasTotal {
+		return c.limit > 0 && int64(c.offset+c.limit) < c.total
+	}
+	return c.limit > 0 && c.rows >= c.limit
+}

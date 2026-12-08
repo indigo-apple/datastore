@@ -3,6 +3,7 @@ package datastore
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -238,6 +239,13 @@ func optionsFromSpec(d DataSetSpec) ([]DataSetOption, error) {
 	if !d.Nest.IsZero() {
 		opts = append(opts, Nest(d.Nest))
 	}
+	if d.Paging != nil {
+		pg, err := core.PagingFromSpec(d.Paging)
+		if err != nil {
+			return nil, core.ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "%v", err)
+		}
+		opts = append(opts, WithPaging(pg))
+	}
 	return opts, nil
 }
 
@@ -306,6 +314,44 @@ func (e *Engine) ApplySpec(sp Spec, mode ApplyMode) (int64, error) {
 		return rev, err
 	}
 	return rev, nil
+}
+
+// SpecIssue 是逐条应用时跳过的一项。
+type SpecIssue struct {
+	Kind string // source | dataset
+	Name string
+	Err  error
+}
+
+func (i SpecIssue) Error() string {
+	return fmt.Sprintf("%s %q: %v", i.Kind, i.Name, i.Err)
+}
+
+// ApplySpecLenient 逐条应用配置：某一条非法只跳过它，其余照常生效。
+//
+// 用途是**启动播种**：配置文件/库里的一条坏配置不应该让整个服务起不来
+// （那会把所有能用的数据源一起拖死）。运行期改配置仍然走 ApplySpec——
+// 那里要的是原子性：要么全生效，要么全不生效。
+//
+// 返回生效条数与跳过项列表（调用方应该把跳过项打进日志）。
+func (e *Engine) ApplySpecLenient(sp Spec) (int, []SpecIssue) {
+	var issues []SpecIssue
+	applied := 0
+	for _, src := range sp.Sources {
+		if _, err := e.ApplySpec(Spec{Sources: []SourceSpec{src}}, ApplyMerge); err != nil {
+			issues = append(issues, SpecIssue{Kind: "source", Name: src.Name, Err: err})
+			continue
+		}
+		applied++
+	}
+	for _, d := range sp.DataSets {
+		if _, err := e.ApplySpec(Spec{DataSets: []DataSetSpec{d}}, ApplyMerge); err != nil {
+			issues = append(issues, SpecIssue{Kind: "dataset", Name: d.Name, Err: err})
+			continue
+		}
+		applied++
+	}
+	return applied, issues
 }
 
 // ExportOption 控制 Export 的行为。

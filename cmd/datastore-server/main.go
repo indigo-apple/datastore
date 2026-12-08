@@ -80,13 +80,19 @@ func main() {
 			log.Fatalf("从配置库读取配置失败: %v", err)
 		}
 		if ok {
-			rev, err := eng.ApplySpec(sp, ds.ApplyReplace)
-			if err != nil {
-				log.Fatalf("配置库里的配置无法生效（结构不兼容？）: %v", err)
+			// 逐条容错：库里某一条配置坏了只跳过它，其余照常服务。
+			// 以前这里是整体 Apply，一条坏配置就让整个服务起不来——所有能用的
+			// 数据源跟着一起挂，代价太大。
+			n, issues := eng.ApplySpecLenient(sp)
+			for _, is := range issues {
+				log.Printf("⚠ 跳过无法生效的配置：%v", is)
 			}
-			if n, _ := store.Rev(ctx); n > 0 {
-				log.Printf("已从配置库加载配置：rev=%d（库写入 %d 次）sources=%d datasets=%d",
-					rev, n, len(sp.Sources), len(sp.DataSets))
+			if n == 0 && len(sp.Sources)+len(sp.DataSets) > 0 {
+				log.Fatalf("配置库里的配置全部无法生效（%d 项），请检查迁移/结构兼容性", len(issues))
+			}
+			if rev, _ := store.Rev(ctx); rev > 0 {
+				log.Printf("已从配置库加载配置：rev=%d（库写入 %d 次）sources=%d datasets=%d 跳过=%d",
+					eng.Rev(), rev, len(sp.Sources), len(sp.DataSets), len(issues))
 			}
 			loaded = true
 		}
@@ -100,12 +106,12 @@ func main() {
 		if err != nil {
 			log.Fatalf("解析 %s 失败: %v", *specFile, err)
 		}
-		rev, err := eng.ApplySpec(spec, ds.ApplyReplace)
-		if err != nil {
-			log.Fatalf("加载配置失败: %v", err)
+		n, issues := eng.ApplySpecLenient(spec)
+		for _, is := range issues {
+			log.Printf("⚠ 跳过无法生效的配置：%v", is)
 		}
-		log.Printf("已加载 %s：rev=%d，sources=%d，datasets=%d",
-			*specFile, rev, len(spec.Sources), len(spec.DataSets))
+		log.Printf("已加载 %s：rev=%d，sources=%d，datasets=%d，生效=%d，跳过=%d",
+			*specFile, eng.Rev(), len(spec.Sources), len(spec.DataSets), n, len(issues))
 		if store != nil {
 			// 播种：把文件里的配置写进库，后续就以库为准。
 			if err := store.Save(ctx, eng.Export(ds.WithSecrets())); err != nil {

@@ -413,6 +413,162 @@ ds.WithDataSet("crm.orderDetail",
 )
 ```
 
+## 分页与总数
+
+SQL 数据源的分页是**声明式**的：告诉引擎「怎么分页」和「总数从哪来」，不用自己拼 LIMIT。
+
+```json
+{
+  "name": "crm.orders", "source": "erp",
+  "sql": "SELECT id, no, amount FROM orders WHERE 1=1 {{if .status}} AND status = :status {{end}} ORDER BY id",
+  "columns": [{"name":"id","kind":"int64"},{"name":"no","kind":"string"},{"name":"amount","kind":"decimal"}],
+  "paging": {
+    "mode": "auto",       // none | auto | sql
+    "unit": "row",        // row | group
+    "count": "auto",      // none | auto | sql
+    "default_limit": 20,
+    "max_limit": 500
+  }
+}
+```
+
+```go
+cur, _ := eng.Query(ctx, "crm.orders", ds.Params{"limit": 20, "offset": 40})
+pc := cur.(ds.PagedCursor)
+total, hasTotal := pc.Total()          // 总行数
+limit, offset := pc.Paging()           // 本次生效的分页参数
+more := pc.HasMore()                   // 还有下一页吗
+```
+
+### 三种分页方式
+
+| mode | SQL 里要写什么 | 实际执行 |
+|---|---|---|
+| `auto` | 什么都不写（**末尾不能有 LIMIT**） | `SELECT * FROM (你的SQL) AS _ds_page LIMIT :limit OFFSET :offset` |
+| `sql` | 自己写 `LIMIT :limit OFFSET :offset` | 原样执行，引擎只负责注入参数 |
+| `none` | — | 不分页（默认，与旧版一致） |
+
+`mode=sql` 时两种写法都支持：
+
+```sql
+-- A. 分页可选（不传就不分页）
+... {{if hasKey . "limit"}} LIMIT :limit OFFSET :offset {{end}}
+
+-- B. 分页必传（更自然，不用包 if）
+... LIMIT :limit OFFSET :offset
+```
+
+不传 `limit` 时用 `default_limit`，超过 `max_limit` 会被 clamp（防止一次拉全表）。
+**页大小参数不接受 NaN/负数/0**，一律回落到默认值——分页参数是翻页工具，
+不值得为它让整个查询失败。
+
+### 总数 = 这条 SQL 命中的行数
+
+`count=auto` 生成的是：
+
+```sql
+SELECT count(*) AS total FROM (<你的 SQL>) AS _ds_count
+```
+
+也就是说 **total 就是「这条 SQL 不分页时会返回多少行」**：`JOIN` 出来的行按行数算，
+`GROUP BY` 过的按分组后的行数算，`DISTINCT` 过的按去重后的行数算。
+
+计数时引擎会把 `limit` 换成 BIGINT 上限、`offset` 归零（`CountParams`），
+所以上面 A/B 两种写法都能数到全量，翻到第几页 `total` 都不变。
+
+**有一个坑会被拒绝**：SQL 里写死 `LIMIT 10` 又声明了 `count` —— 任何写法都裁不掉这个
+10，`total` 永远最多是 10。这种配置在 `Compile` 阶段直接报错，要求改成参数化写法：
+
+```
+dataset "crm.orders" 的 SQL 里写死了 LIMIT 数字，count 只能数到被截断后的行数；
+请改成 {{if hasKey . "limit"}} LIMIT :limit OFFSET :offset {{end}}，或者把 paging.count 设为 none
+```
+
+### `unit=group`：分页单位是「父对象」而不是明细行
+
+这个只在配合 `nest` 折叠时需要，但**不知道就会踩**。
+
+```sql
+SELECT o.id AS order_id, o.no, i.sku FROM orders o LEFT JOIN items i ON i.order_id = o.id
+```
+
+这条 SQL 按行分页会怎样？`LIMIT 1` 拿到的是「订单 1 的第一条明细」，
+折叠出来是**半个订单**（`items` 只有一项），而 `total` 数的是明细行数。翻页时同一个订单
+会在多页里重复出现。实测的错误输出长这样：
+
+```
+total=3  has_more=True  ->  SO-1 items=[A]
+total=3  has_more=True  ->  SO-1 items=[B]     ← 同一个订单又出现一次
+```
+
+声明 `unit=group` 后，引擎改成两段式：先给**父键**分页，再取这些父对象的**全部**明细。
+
+```sql
+SELECT * FROM (<原SQL>) AS _ds_page
+ WHERE (order_id) IN (
+   SELECT order_id FROM (                    -- 多套一层派生表：MySQL 不支持 IN (SELECT ... LIMIT n)
+     SELECT order_id FROM (<原SQL>) AS _ds_keys
+     GROUP BY order_id LIMIT :limit OFFSET :offset
+   ) AS _ds_page_keys)
+```
+
+现在每页都是完整订单，`total` 是**订单数**（不是明细行数），前端页码才对得上。
+
+声明了 `nest` 却没写 `unit=group` 的配置会被直接拒绝——与其给你一个「看起来能跑、
+其实每页都是半个对象」的结果，不如一开始就拦住。
+
+### 计数方式（count）
+
+| count | 行为 |
+|---|---|
+| `none` | 不统计，响应里 `total: null`（默认） |
+| `auto` | 包一层 `SELECT count(*) FROM (你的SQL)` |
+| `sql` | 用你给的 `count_sql`（去重计数、复杂聚合时用） |
+
+`count_sql` 与主查询共用参数（同样拿不到真实的 limit/offset）：
+
+```json
+"paging": {
+  "mode": "auto", "count": "sql",
+  "count_sql": "SELECT count(DISTINCT user_id) FROM orders WHERE 1=1 {{if .status}} AND status = :status {{end}}"
+}
+```
+
+### 为什么不做了 `SQL_CALC_FOUND_ROWS` / `count(*) OVER()`
+
+- `SQL_CALC_FOUND_ROWS` 在 MySQL 8.0.17 已废弃，PostgreSQL / ClickHouse 根本不支持；
+- `count(*) OVER()` 把总数塞进每一行，等于每行多传一个 int64，而且必须改动你的
+  `SELECT` 列（会破坏 `nest` 的列映射）；
+- 两段式（数据一条 SQL、总数一条 SQL）语义最清晰，也便于以后单独给 count 加缓存。
+
+代价是**每次查询多一条 SQL**。表很大且 count 很慢时，两个选择：
+`count: "none"` 只翻页不显示总数，或者 `count: "sql"` 自己写一条廉价的近似计数。
+
+### 与 `max_rows` 的关系
+
+`max_rows` 是硬上限（结果行数超过就截断或报错），`paging` 是正常翻页。
+两者同时存在时 `max_rows` 仍然生效——分页参数被 clamp 到 `max_limit` 之后，
+再受 `max_rows` 兜底，所以即使调用方传 `limit=999999` 也拿不到失控的数据量。
+
+### 响应字段
+
+```json
+{
+  "name": "crm.orders",
+  "columns": ["id","no","amount"],
+  "rows": [...],
+  "count": 20,          // 本次返回的行数
+  "total": 137,         // 命中总行数；count=none 时为 null
+  "limit": 20,
+  "offset": 40,
+  "has_more": true,
+  "truncated": false,   // 是否被 API 层的行数上限截断
+  "elapsed_ms": 7
+}
+```
+
+
+
 ## 错误分类
 
 ```go

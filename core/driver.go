@@ -29,3 +29,12 @@ type Driver interface {
 type Pinger interface {
 	Ping(ctx context.Context) error
 }
+
+// CountQuerier 是可选接口：SQL 类数据源实现它来支持 paging.count。
+//
+// 计数必须由数据源自己跑：只有它知道方言（? 还是 $N）、连接池和超时。
+// 引擎只负责决定「要不要计数、参数怎么裁」。
+type CountQuerier interface {
+	// QueryCount 执行 d 声明的总数查询，返回行数。
+	QueryCount(ctx context.Context, d *DataSet, p Params) (int64, error)
+}

@@ -123,7 +123,25 @@ type (
 	NestSpec  = core.NestSpec
 	NestField = core.NestField
 	NestArray = core.NestArray
+
+	// SQL 分页与总数统计
+	PagingSpec = core.PagingSpec
+	SQLPaging  = core.SQLPaging
 )
+
+// 分页模式。
+const (
+	PagingOff  = core.PagingOff
+	PagingAuto = core.PagingAuto
+	PagingSQL  = core.PagingSQL
+
+	CountOff  = core.CountOff
+	CountAuto = core.CountAuto
+	CountSQL  = core.CountSQL
+)
+
+// PagedCursor 是带分页信息（total / limit / offset / has_more）的游标。
+type PagedCursor = core.PagedCursor
 
 // ============================ SQL 连接器（MySQL / PostgreSQL / ClickHouse） ============================
 //

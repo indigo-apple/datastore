@@ -187,6 +187,39 @@ func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (cor
 	return core.NewSQLCursor(d.Cols, rows), nil
 }
 
+// QueryCount 执行 paging.count 声明的总数查询。
+//
+// 走数据库的 QueryRow 而不是 Driver.Query：计数结果只有一行一列，
+// 没必要为它造一个游标。返回值统一成 int64（ClickHouse 的 count() 给的是 uint64）。
+func (s *Source) QueryCount(ctx context.Context, d *core.DataSet, p core.Params) (int64, error) {
+	q, args, err := d.BuildCountSQLStyle(p, s.cfg.Style)
+	if err != nil {
+		return 0, err
+	}
+	if q == "" {
+		return 0, nil
+	}
+	db, err := s.ensureOpen()
+	if err != nil {
+		return 0, err
+	}
+	var raw any
+	if err := db.QueryRowContext(ctx, q, args...).Scan(&raw); err != nil {
+		return 0, core.ClassifyErr(fmt.Errorf("count 执行失败: %w", err), "query", d.Name, s.cfg.Type)
+	}
+	v, err := core.Convert(raw, core.Int64)
+	if err != nil || v == nil {
+		return 0, core.ErrfWrap(core.ErrSchemaMismatch, "query", d.Name, s.cfg.Type,
+			"count 结果无法转成整数: %T(%v)", raw, raw)
+	}
+	n, ok := v.(int64)
+	if !ok {
+		return 0, core.ErrfWrap(core.ErrSchemaMismatch, "query", d.Name, s.cfg.Type,
+			"count 结果类型异常: %T", v)
+	}
+	return n, nil
+}
+
 // Close 关闭连接池（幂等）。
 func (s *Source) Close() error {
 	s.mu.Lock()

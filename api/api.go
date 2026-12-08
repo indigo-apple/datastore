@@ -388,7 +388,7 @@ func (h *handler) query(w http.ResponseWriter, r *http.Request) {
 		writeAPIErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"name":       name,
 		"rev":        h.eng.Rev(),
 		"columns":    cur.Columns(),
@@ -396,7 +396,36 @@ func (h *handler) query(w http.ResponseWriter, r *http.Request) {
 		"count":      len(rows),
 		"truncated":  truncated,
 		"elapsed_ms": time.Since(start).Milliseconds(),
+	}
+	pagingFields(out, cur, len(rows))
+	writeJSON(w, http.StatusOK, out)
+}
+
+// pagingFields 把分页信息（total / limit / offset / has_more）补进响应。
+//
+// 只有 dataset 声明了 paging 才会带上这些字段：limit>0 是「开了分页」的判据。
+// total 为 null 表示没统计总数（count=none），而不是「0 条」。
+func pagingFields(out map[string]any, cur interface{ Columns() []string }, rows int) {
+	pc, ok := cur.(interface {
+		Total() (int64, bool)
+		Paging() (int, int)
+		HasMore() bool
 	})
+	if !ok {
+		return
+	}
+	limit, offset := pc.Paging()
+	if limit <= 0 && offset == 0 {
+		return
+	}
+	out["limit"] = limit
+	out["offset"] = offset
+	out["has_more"] = pc.HasMore()
+	if total, has := pc.Total(); has {
+		out["total"] = total
+	} else {
+		out["total"] = nil
+	}
 }
 
 // parseQueryBody 支持 {"params":{...},"limit":100} 与直接传参对象两种写法。
