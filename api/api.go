@@ -401,10 +401,16 @@ func (h *handler) query(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// pagingFields 把分页信息（total / limit / offset / has_more）补进响应。
+// pagingFields 把分页信息补进响应，对齐常见列表接口的「当前页 / 页大小 / 总数」：
 //
+//	page        当前页码，从 1 开始（由 offset/limit 推出）
+//	page_size   每页条数（= 本次生效的 limit）
+//	total       命中总行数（不受 LIMIT 影响）；count=none 时为 null
+//	total_pages 总页数（total 已知时才有）
+//	has_more    是否还有下一页
+//
+// limit / offset 也一并保留：它们是入参的原始语义，游标类前端直接用它做偏移。
 // 只有 dataset 声明了 paging 才会带上这些字段：limit>0 是「开了分页」的判据。
-// total 为 null 表示没统计总数（count=none），而不是「0 条」。
 func pagingFields(out map[string]any, cur interface{ Columns() []string }, rows int) {
 	pc, ok := cur.(interface {
 		Total() (int64, bool)
@@ -418,11 +424,20 @@ func pagingFields(out map[string]any, cur interface{ Columns() []string }, rows 
 	if limit <= 0 && offset == 0 {
 		return
 	}
+	page := 1
+	if limit > 0 {
+		page = offset/limit + 1
+	}
 	out["limit"] = limit
 	out["offset"] = offset
+	out["page"] = page
+	out["page_size"] = limit
 	out["has_more"] = pc.HasMore()
 	if total, has := pc.Total(); has {
 		out["total"] = total
+		if limit > 0 {
+			out["total_pages"] = (total + int64(limit) - 1) / int64(limit)
+		}
 	} else {
 		out["total"] = nil
 	}

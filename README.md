@@ -426,6 +426,7 @@ SQL 数据源的分页是**声明式**的：告诉引擎「怎么分页」和「
     "mode": "auto",       // none | auto | sql
     "unit": "row",        // row | group
     "count": "auto",      // none | auto | sql
+    "page_param": "page", // 可选：用页码入参代替 offset
     "default_limit": 20,
     "max_limit": 500
   }
@@ -433,9 +434,9 @@ SQL 数据源的分页是**声明式**的：告诉引擎「怎么分页」和「
 ```
 
 ```go
-cur, _ := eng.Query(ctx, "crm.orders", ds.Params{"limit": 20, "offset": 40})
+cur, _ := eng.Query(ctx, "crm.orders", ds.Params{"page": 3, "limit": 20})
 pc := cur.(ds.PagedCursor)
-total, hasTotal := pc.Total()          // 总行数
+total, hasTotal := pc.Total()          // 命中总行数（与 LIMIT 无关）
 limit, offset := pc.Paging()           // 本次生效的分页参数
 more := pc.HasMore()                   // 还有下一页吗
 ```
@@ -445,7 +446,7 @@ more := pc.HasMore()                   // 还有下一页吗
 | mode | SQL 里要写什么 | 实际执行 |
 |---|---|---|
 | `auto` | 什么都不写（**末尾不能有 LIMIT**） | `SELECT * FROM (你的SQL) AS _ds_page LIMIT :limit OFFSET :offset` |
-| `sql` | 自己写 `LIMIT :limit OFFSET :offset` | 原样执行，引擎只负责注入参数 |
+| `sql` | 自己写 `LIMIT :limit OFFSET :offset`，或直接写死 `LIMIT 10` | 原样执行，引擎只负责注入参数 |
 | `none` | — | 不分页（默认，与旧版一致） |
 
 `mode=sql` 时两种写法都支持：
@@ -456,33 +457,67 @@ more := pc.HasMore()                   // 还有下一页吗
 
 -- B. 分页必传（更自然，不用包 if）
 ... LIMIT :limit OFFSET :offset
+
+-- C. 写死页大小（不做真翻页，只是限制返回条数）
+... LIMIT 10
 ```
 
 不传 `limit` 时用 `default_limit`，超过 `max_limit` 会被 clamp（防止一次拉全表）。
 **页大小参数不接受 NaN/负数/0**，一律回落到默认值——分页参数是翻页工具，
 不值得为它让整个查询失败。
 
+想用「页码」而不是「偏移量」的话，声明 `page_param`：
+
+```json
+"paging": { "mode": "auto", "count": "auto", "page_param": "page", "default_limit": 20 }
+```
+
+之后 `page=3&limit=20` 等价于 `offset=40`。显式传了 `offset` 就以 `offset` 为准
+（两者同时存在时不按页码重算，避免算出矛盾的位置）。
+
 ### 总数 = 这条 SQL 命中的行数
 
 `count=auto` 生成的是：
 
 ```sql
-SELECT count(*) AS total FROM (<你的 SQL>) AS _ds_count
+SELECT count(*) AS total FROM (<你的 SQL，已去掉顶层分页子句>) AS _ds_count
 ```
 
-也就是说 **total 就是「这条 SQL 不分页时会返回多少行」**：`JOIN` 出来的行按行数算，
-`GROUP BY` 过的按分组后的行数算，`DISTINCT` 过的按去重后的行数算。
+也就是说 **total 就是「这条 SQL 命中多少行」，与你分页用的 LIMIT 无关**：`JOIN` 出来的
+行按行数算，`GROUP BY` 过的按分组后的行数算，`DISTINCT` 过的按去重后的行数算，
+翻到第几页都一样。
 
-计数时引擎会把 `limit` 换成 BIGINT 上限、`offset` 归零（`CountParams`），
-所以上面 A/B 两种写法都能数到全量，翻到第几页 `total` 都不变。
+实现方式是**把顶层 LIMIT / OFFSET / FETCH 子句整段切掉**再包 count：
 
-**有一个坑会被拒绝**：SQL 里写死 `LIMIT 10` 又声明了 `count` —— 任何写法都裁不掉这个
-10，`total` 永远最多是 10。这种配置在 `Compile` 阶段直接报错，要求改成参数化写法：
-
+```sql
+SELECT ... ORDER BY id LIMIT 10            → { ... ORDER BY id }
+SELECT ... LIMIT :limit OFFSET :offset      → { ... }
+SELECT ... LIMIT 0, 10                      → { ... }
+SELECT ... FETCH FIRST 10 ROWS ONLY         → { ... }
 ```
-dataset "crm.orders" 的 SQL 里写死了 LIMIT 数字，count 只能数到被截断后的行数；
-请改成 {{if hasKey . "limit"}} LIMIT :limit OFFSET :offset {{end}}，或者把 paging.count 设为 none
+
+所以上面 A/B/C 三种写法都能数对，**不需要为了 count 去迁就写法**。
+
+只有「括号深度 0」的分页子句会被切掉——子查询、CTE、窗口函数里的 LIMIT 是业务语义
+（比如「每组取前 3 名」），保留原样：
+
+```sql
+SELECT * FROM (SELECT ... ORDER BY v DESC LIMIT 3) x   -- 子查询 LIMIT 保留
+SELECT row_number() OVER (PARTITION BY g ORDER BY n)   -- 窗口定义保留
 ```
+
+字符串与注释里的 `limit` 也不会被误判：`'limit 10'`、`-- limit`、`/* LIMIT */`、
+`$$...$$` 都被跳过。
+
+**唯一要注意的**：如果你的 LIMIT 是*业务语义*（「只要最贵的 10 个」），那 `total` 会是
+全部命中行数，与 rows 长度不一致——这种场景用 `count: "sql"` 自己写语义一致的计数：
+
+```json
+"paging": { "mode": "sql", "count": "sql",
+            "count_sql": "SELECT count(*) FROM (SELECT ... ORDER BY amount DESC LIMIT 10) t" }
+```
+
+`count_sql` 不会被引擎改写，返回什么就是什么。
 
 ### `unit=group`：分页单位是「父对象」而不是明细行
 
@@ -522,10 +557,11 @@ SELECT * FROM (<原SQL>) AS _ds_page
 | count | 行为 |
 |---|---|
 | `none` | 不统计，响应里 `total: null`（默认） |
-| `auto` | 包一层 `SELECT count(*) FROM (你的SQL)` |
+| `auto` | 切掉顶层 LIMIT/OFFSET 后包一层 `SELECT count(*) FROM (你的SQL)` |
 | `sql` | 用你给的 `count_sql`（去重计数、复杂聚合时用） |
 
-`count_sql` 与主查询共用参数（同样拿不到真实的 limit/offset）：
+`count_sql` 与主查询共用参数（`limit` 会被填成 BIGINT 上限、`offset` 为 0，
+方便你在里面写 `{{if}}` 之类的可选条件）：
 
 ```json
 "paging": {
@@ -550,15 +586,18 @@ SELECT * FROM (<原SQL>) AS _ds_page
 两者同时存在时 `max_rows` 仍然生效——分页参数被 clamp 到 `max_limit` 之后，
 再受 `max_rows` 兜底，所以即使调用方传 `limit=999999` 也拿不到失控的数据量。
 
-### 响应字段
+### 响应字段（对齐常见列表接口）
 
 ```json
 {
   "name": "crm.orders",
   "columns": ["id","no","amount"],
   "rows": [...],
-  "count": 20,          // 本次返回的行数
-  "total": 137,         // 命中总行数；count=none 时为 null
+  "count": 20,          // 本次返回的行数（rows 的长度）
+  "page": 3,            // 当前页，从 1 开始
+  "page_size": 20,      // 每页条数（= 生效的 limit）
+  "total": 137,         // 命中总行数，不受 LIMIT 影响；count=none 时为 null
+  "total_pages": 7,     // 总页数，total 已知时才有
   "limit": 20,
   "offset": 40,
   "has_more": true,
@@ -566,6 +605,9 @@ SELECT * FROM (<原SQL>) AS _ds_page
   "elapsed_ms": 7
 }
 ```
+
+前端翻页只需要 `page / page_size / total`（`total_pages` 省得自己算）；
+`limit / offset / has_more` 保留给需要偏移语义的调用方。
 
 
 

@@ -138,6 +138,7 @@ type SQLPaging struct {
 	Unit         PagingUnit
 	LimitParam   string // 入参名，默认 limit
 	OffsetParam  string // 入参名，默认 offset
+	PageParam    string // 可选：1 起的页码入参名；设了就能用 page 代替 offset
 	DefaultLimit int    // 未传 limit 时的页大小，默认 20
 	MaxLimit     int    // 页大小上限，默认 500（防止一次拉全表）
 	Count        CountMode
@@ -208,13 +209,30 @@ func (p SQLPaging) Resolve(in Params) (limit, offset int) {
 			offset = int(n.(int64))
 		}
 	}
+	// 页码入参（可选，需显式声明 page_param）：没有显式 offset 时按页码换算。
+	// 页码从 1 开始；显式传了 offset 就以 offset 为准（两者同时存在时 offset 优先，
+	// 避免「前端同时传 page 和 offset」时算出互相矛盾的位置）。
+	if p.PageParam != "" && limit > 0 {
+		if _, hasOffset := in[p.OffsetParamName()]; !hasOffset {
+			if v, ok := in[p.PageParam]; ok && v != nil {
+				if n, err := toInt64(v); err == nil {
+					pg := int(n.(int64))
+					if pg < 1 {
+						pg = 1
+					}
+					offset = (pg - 1) * limit
+				}
+			}
+		}
+	}
 	if offset < 0 {
 		offset = 0
 	}
 	return limit, offset
 }
 
-// Inject 把 limit / offset 写进参数表（覆盖调用方给的原始值，写入的是 clamp 后的 int64）。
+// Inject 把 limit / offset（以及可选的 page）写进参数表（覆盖调用方给的原始值，
+// 写入的是 clamp 后的 int64）。
 func (p SQLPaging) Inject(eff Params) {
 	if p.Mode == PagingOff {
 		return
@@ -222,12 +240,15 @@ func (p SQLPaging) Inject(eff Params) {
 	limit, offset := p.Resolve(eff)
 	eff[p.LimitParamName()] = int64(limit)
 	eff[p.OffsetParamName()] = int64(offset)
+	if p.PageParam != "" && limit > 0 {
+		eff[p.PageParam] = int64(offset/limit + 1)
+	}
 }
 
 // StripParams 返回一份去掉 limit / offset 的参数副本。
 //
-// 仅用于「SQL 里用 {{if hasKey . "limit"}} 包裹了分页」的写法。真正的计数走
-// CountParams——它能同时兼容「包了 if」和「直接写 LIMIT :limit」两种写法。
+// 保留给调用方在自定义取数逻辑里模拟「不分页」时使用；引擎自身的计数不再依赖它
+// （见 StripLimitClause——切子句比摘参数更彻底，写死的 LIMIT 也能裁掉）。
 func (p SQLPaging) StripParams(in Params) Params {
 	out := make(Params, len(in))
 	lp, op := p.LimitParamName(), p.OffsetParamName()
@@ -328,6 +349,7 @@ func (p SQLPaging) Spec() *PagingSpec {
 		Unit:         p.Unit.String(),
 		LimitParam:   p.LimitParam,
 		OffsetParam:  p.OffsetParam,
+		PageParam:    p.PageParam,
 		DefaultLimit: p.DefaultLimit,
 		MaxLimit:     p.MaxLimit,
 		Count:        p.Count.String(),
@@ -357,6 +379,7 @@ func PagingFromSpec(s *PagingSpec) (SQLPaging, error) {
 		Unit:         unit,
 		LimitParam:   s.LimitParam,
 		OffsetParam:  s.OffsetParam,
+		PageParam:    s.PageParam,
 		DefaultLimit: s.DefaultLimit,
 		MaxLimit:     s.MaxLimit,
 		Count:        count,
@@ -381,6 +404,8 @@ func nonNilKeys(p Params) []string {
 // 只看「最后一个 FROM/WHERE 之后的 LIMIT 关键字」是不完整的解析，这里用更保守的
 // 办法：去掉尾部空白与分号后，用正则匹配字符串结尾处的 LIMIT 子句。宁可漏判
 // （漏判只是多包一层，结果仍然正确），也不要误判导致合法 SQL 被拒。
+//
+// 只用于 paging.mode=auto 的冲突检查；真正的计数裁剪走 StripLimitClause。
 func hasTrailingLimit(sqlText string) bool {
 	s := strings.TrimSpace(trimSemicolon(sqlText))
 	// 去掉结尾的 {{end}}（可选条件块里的 LIMIT 也会被包一层，但那是用户显式写的）
@@ -388,16 +413,156 @@ func hasTrailingLimit(sqlText string) bool {
 	return trailingLimitRE.MatchString(s)
 }
 
-// trailingLiteralLimitRE 匹配以「写死的数字 LIMIT」结尾的 SQL。
-// 与 trailingLimitRE 的区别：只认字面量数字，不认 :limit / ? 占位符。
-var trailingLiteralLimitRE = regexp.MustCompile(`(?is)\blimit\s+\d+(\s*,\s*\d+)?(\s+offset\s+\d+)?\s*$`)
-
-// hasTrailingLiteralLimit 判断 SQL 末尾是否写死了 LIMIT 数字。
+// ============================ 剥离 LIMIT 子句 ============================
 //
-// 这种写法无法在计数时裁掉（我们能裁的是参数），所以 count 会失真——
-// 声明了 count 又写死 LIMIT 属于配置矛盾，Compile 阶段直接拒绝。
-func hasTrailingLiteralLimit(sqlText string) bool {
-	s := strings.TrimSpace(trimSemicolon(sqlText))
-	s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "{{end}}"))
-	return trailingLiteralLimitRE.MatchString(s)
+// 分页要用 LIMIT，但总数要的是「不加 LIMIT 时这条 SQL 命中多少行」。
+// 上一版靠「把 limit 参数换成极大值」来中和，代价是写死的 LIMIT 10 无法中和，
+// 只能报错逼用户改写法——那是让用户为引擎的实现缺陷买单。
+//
+// 正确的做法是：计数时把**顶层**的 LIMIT / OFFSET / FETCH 子句整个切掉。
+//
+//	SELECT ... ORDER BY id LIMIT 10           → SELECT ... ORDER BY id
+//	SELECT ... LIMIT 0, 10                    → SELECT ...
+//	SELECT ... LIMIT :limit OFFSET :offset     → SELECT ...
+//	SELECT ... FETCH FIRST 10 ROWS ONLY        → SELECT ...
+//
+// 关键约束：只切「括号深度 0」的 LIMIT。子查询、CTE、窗口函数里的 LIMIT 是业务
+// 语义（如「每组取前 3 名」），切掉会算错：
+//
+//	SELECT * FROM (SELECT ... LIMIT 3) x           ← 保留
+//	SELECT row_number() OVER (... ROWS ...)        ← 保留
+//
+// 扫描器要能区分字符串与注释，否则 `'limit 10'`、`-- limit` 这种内容会被误判：
+//   - '...'（含 '' 与 \' 转义）、"..."、`...` 引号段
+//   - -- 与 # 行注释、/* ... */ 块注释（支持嵌套）
+//   - $$...$$ / $tag$...$tag$ 美元引用（PostgreSQL）
+
+// StripLimitClause 切掉 SQL 顶层的 LIMIT / OFFSET / FETCH 子句。
+// 没有分页子句时原样返回（只去尾部空白与分号）。
+func StripLimitClause(sqlText string) string {
+	s := sqlText
+	n := len(s)
+	depth := 0
+	prevSig := byte(0) // 上一个非空白字符，用于排除 t.limit 这类限定名
+	for i := 0; i < n; {
+		c := s[i]
+		switch c {
+		case '\'', '"', '`':
+			i = skipQuoted(s, i, c)
+			prevSig = c
+			continue
+		case '$':
+			if j, ok := skipDollarQuoted(s, i); ok {
+				i = j
+				prevSig = '$'
+				continue
+			}
+		case '-':
+			if i+1 < n && s[i+1] == '-' {
+				i = skipLineComment(s, i)
+				continue
+			}
+		case '#':
+			i = skipLineComment(s, i)
+			continue
+		case '/':
+			if i+1 < n && s[i+1] == '*' {
+				i = skipBlockComment(s, i)
+				continue
+			}
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		}
+		if depth == 0 && isIdentStart(c) && prevSig != '.' {
+			j := i
+			for j < n && isIdentPart(s[j]) {
+				j++
+			}
+			switch strings.ToUpper(s[i:j]) {
+			case "LIMIT", "OFFSET", "FETCH":
+				return strings.TrimSpace(trimSemicolon(s[:i]))
+			}
+			i = j
+			prevSig = s[j-1]
+			continue
+		}
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			prevSig = c
+		}
+		i++
+	}
+	return strings.TrimSpace(trimSemicolon(s))
+}
+
+// skipQuoted 从引号 i 跳到配对引号之后（未闭合则到结尾）。
+func skipQuoted(s string, i int, q byte) int {
+	j := i + 1
+	for j < len(s) {
+		// MySQL 的反斜杠转义（'it\'s'）；PostgreSQL 标准字符串里 \ 是普通字符，
+		// 这里按 MySQL 处理——真实 SQL 里「\ 紧贴收尾引号」极罕见，取舍见注释。
+		if s[j] == '\\' && q == '\'' && j+1 < len(s) {
+			j += 2
+			continue
+		}
+		if s[j] == q {
+			if j+1 < len(s) && s[j+1] == q { // '' 双写转义
+				j += 2
+				continue
+			}
+			return j + 1
+		}
+		j++
+	}
+	return len(s)
+}
+
+// skipDollarQuoted 识别并跳过 $tag$ ... $tag$（tag 可为空）。不是美元引用返回 false。
+func skipDollarQuoted(s string, i int) (int, bool) {
+	j := i + 1
+	for j < len(s) && isIdentPart(s[j]) {
+		j++
+	}
+	if j >= len(s) || s[j] != '$' {
+		return i, false
+	}
+	tag := s[i : j+1]
+	if k := strings.Index(s[j+1:], tag); k >= 0 {
+		return j + 1 + k + len(tag), true
+	}
+	return len(s), true // 未闭合：吃到结尾，避免把后面的 LIMIT 当成子句
+}
+
+// skipLineComment 跳到行尾（不含换行符，换行交给主循环处理）。
+func skipLineComment(s string, i int) int {
+	for j := i; j < len(s); j++ {
+		if s[j] == '\n' {
+			return j
+		}
+	}
+	return len(s)
+}
+
+// skipBlockComment 跳过 /* ... */，支持 PostgreSQL 的嵌套块注释。
+func skipBlockComment(s string, i int) int {
+	depth := 0
+	for j := i; j < len(s); {
+		switch {
+		case j+1 < len(s) && s[j] == '/' && s[j+1] == '*':
+			depth++
+			j += 2
+		case j+1 < len(s) && s[j] == '*' && s[j+1] == '/':
+			depth--
+			j += 2
+			if depth == 0 {
+				return j
+			}
+		default:
+			j++
+		}
+	}
+	return len(s)
 }

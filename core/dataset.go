@@ -113,17 +113,11 @@ func (d *DataSet) Compile() error {
 			return fmt.Errorf("dataset %s: %w", d.Name, err)
 		}
 		d.tmpl = t
+		// mode=auto 时引擎自己会加 LIMIT，用户再写一个就是双重分页，
+		// 而且计数只会切掉外层、内层的 LIMIT 仍会把总数截断——属于配置冲突，报错。
 		if d.Paging.Mode == PagingAuto && hasTrailingLimit(d.SQLText) {
 			return fmt.Errorf("%w: dataset %q 声明了 paging.mode=auto，但 SQL 自己已经带了 LIMIT；"+
 				"要么删掉 SQL 里的 LIMIT，要么把 mode 改成 sql 自己写", ErrConfig, d.Name)
-		}
-		// 硬编码的 LIMIT 无法在计数时裁掉：count 数的是「这条 SQL 返回多少行」，
-		// 而 SQL 自己写死 LIMIT 10 的话，无论命中多少条都只数出 10。
-		// 想统计真实命中数就用参数化写法，让引擎在 count 时把参数摘掉。
-		if d.Paging.Count != CountOff && hasTrailingLiteralLimit(d.SQLText) {
-			return fmt.Errorf("%w: dataset %q 的 SQL 里写死了 LIMIT 数字，count 只能数到被截断后的行数；"+
-				"请改成 {{if hasKey . \"limit\"}} LIMIT :limit OFFSET :offset {{end}}，"+
-				"或者把 paging.count 设为 none 只做分页", ErrConfig, d.Name)
 		}
 		if d.Paging.Count == CountSQL {
 			ct, err := CompileSQLTemplate(d.Name+"#count", d.Paging.CountSQL, d.Whitelist)
@@ -250,7 +244,7 @@ func (d *DataSet) BuildSQLStyle(p Params, style PlaceholderStyle) (query string,
 		return "", nil, nil, err
 	}
 	// 分页参数注入：必须在渲染前写进 eff，否则 {{if hasKey . "limit"}} 判断不到。
-	// 注意 count 查询走的是 BuildCountSQLStyle，那里会用 StripParams 去掉它们。
+	// 注意 count 查询走的是 BuildCountSQLStyle，那里会把顶层 LIMIT 子句整段切掉。
 	if d.Paging.Mode != PagingOff {
 		d.Paging.Inject(eff)
 		effective = nonNilKeys(eff)
@@ -277,6 +271,14 @@ func (d *DataSet) BuildSQLStyle(p Params, style PlaceholderStyle) (query string,
 		for _, s := range segs {
 			if s.Name != "" {
 				allowed[s.Name] = true
+			}
+		}
+		// 分页参数是引擎自己注入的，不该被严格模式当成「未知参数」拦下。
+		if d.Paging.Mode != PagingOff {
+			allowed[d.Paging.LimitParamName()] = true
+			allowed[d.Paging.OffsetParamName()] = true
+			if d.Paging.PageParam != "" {
+				allowed[d.Paging.PageParam] = true
 			}
 		}
 		for k := range eff {
@@ -493,12 +495,18 @@ func coerceParamValue(v any, k Kind) (any, bool) {
 
 // BuildCountSQLStyle 构建总数查询（未声明 count 时返回空串）。
 //
-// 与 BuildSQL 的关键差别：这里用 StripParams 去掉了 limit / offset，
-// 再把参数交给渲染，所以 mode=sql 下用户写的
+// 语义：**total = 这条 SQL 在去掉分页子句后命中的行数**，与「当前页有几行」无关。
 //
-//	{{if hasKey . "limit"}} LIMIT :limit OFFSET :offset {{end}}
+// 做法：先按正常参数渲染 SQL（这样 {{if hasKey . "limit"}} 之类的模板照常展开），
+// 再用 StripLimitClause 把顶层的 LIMIT/OFFSET/FETCH 整段切掉，最后包一层 count(*)。
+// 这样三种写法都能数对：
 //
-// 在计数时会自动裁掉，数出来的是全量总数而不是当页行数。
+//	LIMIT :limit OFFSET :offset                     （参数化，最自然）
+//	{{if hasKey . "limit"}} LIMIT .. {{end}}        （可选分页）
+//	LIMIT 10                                        （写死数字）
+//
+// 参数仍走 CountParams（limit=BIGINT 上限、offset=0）：切掉子句后若 SQL 别处
+// （如 WHERE 条件）还引用了同名参数，仍能绑上值，不会出现「占位符缺失」。
 func (d *DataSet) BuildCountSQLStyle(p Params, style PlaceholderStyle) (string, []any, error) {
 	if d.Paging.Count == CountOff {
 		return "", nil, nil
@@ -507,8 +515,6 @@ func (d *DataSet) BuildCountSQLStyle(p Params, style PlaceholderStyle) (string, 
 	if err != nil {
 		return "", nil, err
 	}
-	// 计数时把 limit 换成极大值、offset 归零（见 CountParams 注释）：
-	// 这样「{{if}} 包裹」和「直接写 LIMIT :limit」两种写法都能数到全量。
 	eff = d.Paging.CountParams(eff)
 
 	var text string
@@ -521,6 +527,8 @@ func (d *DataSet) BuildCountSQLStyle(p Params, style PlaceholderStyle) (string, 
 	default: // CountAuto
 		text, err = d.tmpl.Render(eff)
 		if err == nil {
+			// 关键一步：切掉顶层分页子句，count 才是「命中行数」而不是「本页行数」。
+			text = StripLimitClause(strings.TrimSpace(text))
 			if d.Paging.Unit == PagingGroup {
 				text = groupCountSQL(text, d.Nest.Key)
 			} else {

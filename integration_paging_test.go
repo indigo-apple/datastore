@@ -236,6 +236,77 @@ func TestIntegrationClickHousePaging(t *testing.T) {
 	}
 }
 
+// 写死的 LIMIT 也要数对：SQL 里 LIMIT 10 只是「每页 10 条」，
+// total 必须是这条 SQL 命中多少行（23），不是 10。
+func TestIntegrationPostgresPagingLiteralLimit(t *testing.T) {
+	dsn := envDSN(t, "DS_TEST_PG_DSN")
+	ctx := context.Background()
+
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("打开 PG: %v", err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`DROP TABLE IF EXISTS ds_it_page_lit`,
+		`CREATE TABLE ds_it_page_lit (id bigint PRIMARY KEY, grp text)`,
+		`INSERT INTO ds_it_page_lit SELECT g, CASE WHEN g % 2 = 0 THEN 'even' ELSE 'odd' END
+		   FROM generate_series(1, 23) AS g`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("准备数据失败: %v\nSQL: %s", err, q)
+		}
+	}
+
+	eng, err := ds.New(ds.WithSource("erp", ds.Postgres(dsn)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.ApplySpec(ds.Spec{
+		Sources: []ds.SourceSpec{{Name: "erp", Type: "postgres", DSN: dsn}},
+		DataSets: []ds.DataSetSpec{{
+			Name: "page.literal", Source: "erp",
+			// 用户最自然的写法：要分页就直接写死 LIMIT 10。
+			SQL:     `SELECT id, grp FROM ds_it_page_lit WHERE 1=1 {{if .grp}} AND grp = :grp {{end}} ORDER BY id LIMIT 10`,
+			Columns: []ds.ColumnSpec{{Name: "id", Kind: "int64"}, {Name: "grp", Kind: "string"}},
+			Paging:  &ds.PagingSpec{Mode: "sql", Count: "auto", DefaultLimit: 10},
+		}},
+	}, ds.ApplyMerge); err != nil {
+		t.Fatalf("ApplySpec: %v", err)
+	}
+
+	// 全量 23 行：本页 10 行，total 必须 23
+	cur, err := eng.Query(ctx, "page.literal", nil)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	pc, _ := cur.(ds.PagedCursor)
+	if total, has := pc.Total(); !has || total != 23 {
+		t.Fatalf("total = %d has=%v, want 23（写死的 LIMIT 没被切掉？）", total, has)
+	}
+	if got := drainIDs(t, cur); len(got) != 10 {
+		t.Fatalf("本页 %d 行, want 10", len(got))
+	}
+
+	// 过滤后 12 行：total 12，本页 10，还有下一页
+	cur2, err := eng.Query(ctx, "page.literal", ds.Params{"grp": "odd"})
+	if err != nil {
+		t.Fatalf("Query filtered: %v", err)
+	}
+	pc2, _ := cur2.(ds.PagedCursor)
+	if total, _ := pc2.Total(); total != 12 {
+		t.Fatalf("过滤后 total = %d, want 12", total)
+	}
+	if got := drainIDs(t, cur2); len(got) != 10 {
+		t.Fatalf("过滤后本页 %d 行, want 10", len(got))
+	}
+	if !pc2.HasMore() {
+		t.Fatal("12 行 / 每页 10，应有下一页")
+	}
+}
+
 // drainIDs 读完游标并取出 id 列。
 func drainIDs(t *testing.T, cur ds.Cursor) []int64 {
 	t.Helper()

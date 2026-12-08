@@ -145,7 +145,7 @@ func TestPagingCustomParamNames(t *testing.T) {
 // ============================ count ============================
 
 func TestCountAutoNeutralizesLimit(t *testing.T) {
-	// 用户自己写分页时，count 必须把 limit 中和掉，否则数出来的是当页行数。
+	// 用户自己写分页时，count 必须切掉分页子句，否则数出来的是当页行数。
 	d := compile(t, newPagingSet(
 		"SELECT id FROM t WHERE 1=1 {{if .status}} AND status = :status {{end}} {{if hasKey . \"limit\"}} LIMIT :limit OFFSET :offset {{end}}",
 		SQLPaging{Mode: PagingSQL, Count: CountAuto}))
@@ -156,12 +156,12 @@ func TestCountAutoNeutralizesLimit(t *testing.T) {
 	if !strings.HasPrefix(norm(q), "SELECT count(*) AS total FROM (") {
 		t.Fatalf("q = %q", norm(q))
 	}
-	// 传进来的 limit=10 不能出现在 count 的参数里（会被换成极大值）
-	if len(args) != 3 || args[0] != "paid" {
-		t.Fatalf("args = %#v", args)
+	// 分页子句被切掉后，limit/offset 不再出现在 count 的 SQL 与参数里
+	if strings.Contains(norm(q), "LIMIT") || strings.Contains(norm(q), "OFFSET") {
+		t.Fatalf("count 不该保留分页子句: %q", norm(q))
 	}
-	if args[1] == int64(10) || args[1] != int64(MaxLimitCount) {
-		t.Fatalf("count 的 limit 应被中和成极大值，实际 %#v", args[1])
+	if len(args) != 1 || args[0] != "paid" {
+		t.Fatalf("args = %#v", args)
 	}
 }
 

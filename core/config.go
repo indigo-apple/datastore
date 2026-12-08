@@ -147,6 +147,7 @@ type PagingSpec struct {
 	Unit         string `json:"unit,omitempty"`          // row|group（配合 nest 时用 group）
 	LimitParam   string `json:"limit_param,omitempty"`   // 默认 limit
 	OffsetParam  string `json:"offset_param,omitempty"`  // 默认 offset
+	PageParam    string `json:"page_param,omitempty"`    // 可选：1 起的页码入参名（如 page），与 offset 二选一
 	DefaultLimit int    `json:"default_limit,omitempty"` // 默认 20
 	MaxLimit     int    `json:"max_limit,omitempty"`     // 默认 500
 	Count        string `json:"count,omitempty"`         // none|auto|sql
