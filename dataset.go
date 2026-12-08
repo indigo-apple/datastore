@@ -80,6 +80,25 @@ func SortWhitelist(m map[string]string) DataSetOption {
 	})
 }
 
+// Nest 把扁平结果折叠成嵌套结构（一对一用 object，一对多用 array）。
+//
+//	ds.Nest(&ds.NestSpec{
+//	    Key: []string{"order_id"},
+//	    Fields: []ds.NestField{
+//	        {Name: "id", Ref: "order_id"},
+//	        {Name: "items", Array: &ds.NestArray{
+//	            Key:    []string{"item_id"},
+//	            Fields: []ds.NestField{{Name: "sku", Ref: "sku"}},
+//	        }},
+//	    },
+//	})
+func Nest(spec *NestSpec) DataSetOption {
+	return dsOptFunc(func(d *core.DataSet) error {
+		d.Nest = spec
+		return nil
+	})
+}
+
 // MaxRows 是本 DataSet 单次查询返回的最大行数。
 func MaxRows(n int) DataSetOption {
 	return dsOptFunc(func(d *core.DataSet) error {

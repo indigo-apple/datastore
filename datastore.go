@@ -115,6 +115,11 @@ type (
 	ColumnSpec  = core.ColumnSpec
 	ParamSpec   = core.ParamSpec
 	PagerSpec   = core.PagerSpec
+
+	// 嵌套输出（JOIN 折叠）
+	NestSpec  = core.NestSpec
+	NestField = core.NestField
+	NestArray = core.NestArray
 )
 
 // ============================ MySQL 连接器 ============================

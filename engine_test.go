@@ -256,3 +256,77 @@ func TestEngineQuerySpec(t *testing.T) {
 		t.Fatal("未知 source 应报错")
 	}
 }
+
+// TestEngineNestJoin 覆盖「JOIN 出来是扁平笛卡尔积 → 输出折叠成嵌套结构」。
+func TestEngineNestJoin(t *testing.T) {
+	eng, mock := newMockEngine(t)
+	flatCols := []string{"order_id", "order_no", "customer_id", "customer_name", "item_id", "sku", "qty"}
+	rows := sqlmock.NewRows(flatCols).
+		AddRow(int64(1), "SO-1", int64(10), "ACME", int64(100), "A", int64(2)).
+		AddRow(int64(1), "SO-1", int64(10), "ACME", int64(101), "B", int64(1)).
+		AddRow(int64(1), "SO-1", int64(10), "ACME", int64(100), "A", int64(2)). // 第二个子表造成的重复
+		AddRow(int64(2), "SO-2", nil, nil, nil, nil, nil)                       // LEFT JOIN 全空
+	mock.ExpectQuery("SELECT o.id").WillReturnRows(rows)
+
+	spec := DataSetSpec{
+		Name: "tmp.join", Source: "m", Kind: "sql",
+		SQL: "SELECT o.id AS order_id FROM orders o",
+		Columns: []ColumnSpec{
+			{Name: "order_id", Kind: "int64"}, {Name: "order_no", Kind: "string"},
+			{Name: "customer_id", Kind: "int64"}, {Name: "customer_name", Kind: "string"},
+			{Name: "item_id", Kind: "int64"}, {Name: "sku", Kind: "string"}, {Name: "qty", Kind: "int64"},
+		},
+		Nest: &NestSpec{
+			Key: []string{"order_id"},
+			Fields: []NestField{
+				{Name: "id", Ref: "order_id"},
+				{Name: "no", Ref: "order_no"},
+				{Name: "customer", Object: []NestField{
+					{Name: "id", Ref: "customer_id"}, {Name: "name", Ref: "customer_name"},
+				}},
+				{Name: "items", Array: &NestArray{
+					Key: []string{"item_id"},
+					Fields: []NestField{
+						{Name: "id", Ref: "item_id"}, {Name: "sku", Ref: "sku"}, {Name: "qty", Ref: "qty"},
+					},
+				}},
+			},
+		},
+	}
+	cur, err := eng.QuerySpec(context.Background(), spec, nil)
+	if err != nil {
+		t.Fatalf("QuerySpec: %v", err)
+	}
+	defer cur.Close()
+
+	if cols := cur.Columns(); len(cols) != 4 || cols[0] != "id" || cols[3] != "items" {
+		t.Fatalf("顶层列 = %v", cols)
+	}
+	var out []map[string]any
+	for cur.Next() {
+		var m map[string]any
+		if err := cur.Scan(&m); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		out = append(out, m)
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("父行数 = %d, want 2", len(out))
+	}
+	items, _ := out[0]["items"].([]Row)
+	if len(items) != 2 {
+		t.Fatalf("子行数 = %d, want 2（去重后）", len(items))
+	}
+	if cust, _ := out[0]["customer"].(Row); cust == nil || cust["name"] != "ACME" {
+		t.Fatalf("一对一对象 = %v", out[0]["customer"])
+	}
+	if out[1]["customer"] != nil {
+		t.Fatalf("LEFT JOIN 没匹配上时对象应为 null: %v", out[1]["customer"])
+	}
+	if items2, _ := out[1]["items"].([]Row); len(items2) != 0 {
+		t.Fatalf("空数组 = %v", out[1]["items"])
+	}
+}

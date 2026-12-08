@@ -53,6 +53,8 @@ type DataSet struct {
 	Overflow OverflowMode
 	Decls    map[string]*ParamDecl
 	Pager    Pager
+	// Nest 非空时，游标吐的是折叠后的嵌套行（见 nest.go）。
+	Nest *NestSpec
 }
 
 // NewDataSet 构造一个带默认值的 DataSet。
@@ -354,6 +356,7 @@ func (d *DataSet) Spec() DataSetSpec {
 		}
 		out.Columns = append(out.Columns, cs)
 	}
+	out.Nest = d.Nest
 	names := make([]string, 0, len(d.Decls))
 	for n := range d.Decls {
 		names = append(names, n)

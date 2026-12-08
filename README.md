@@ -266,6 +266,80 @@ s := eng.Snapshot()
 rev := eng.Rev()
 ```
 
+## 嵌套输出：JOIN 结果折叠
+
+关系库的 JOIN 返回的是扁平笛卡尔积（一行 = 父字段 + 子字段 + 孙字段…）。
+**SQL 保持平铺**（能走索引、能分页、能聚合），输出结构由 `nest` 声明在取数之后折叠：
+
+```json
+{
+  "name": "crm.orderDetail",
+  "source": "crm",
+  "sql": "SELECT o.id AS order_id, o.no AS order_no, c.name AS customer_name, i.sku, i.qty\nFROM orders o LEFT JOIN customer c ON c.id=o.customer_id\nLEFT JOIN order_item i ON i.order_id=o.id ORDER BY o.id, i.id",
+  "columns": [
+    {"name":"order_id","kind":"int64"},{"name":"order_no","kind":"string"},
+    {"name":"customer_name","kind":"string"},{"name":"sku","kind":"string"},{"name":"qty","kind":"int64"}
+  ],
+  "nest": {
+    "key": ["order_id"],
+    "fields": [
+      {"name":"id", "ref":"order_id"},
+      {"name":"no", "ref":"order_no"},
+      {"name":"customer", "object":[{"name":"name","ref":"customer_name"}]},
+      {"name":"items", "array":{"key":["sku"],"fields":[
+        {"name":"sku","ref":"sku"},{"name":"qty","ref":"qty"}]}}
+    ]
+  }
+}
+```
+
+输出：
+
+```json
+[{"id":1,"no":"SO-1","customer":{"name":"ACME"},
+  "items":[{"sku":"A","qty":2},{"sku":"B","qty":1}]}]
+```
+
+规则：
+
+| 声明 | 语义 |
+|---|---|
+| `key` | 父行主键（引用结果列）。**留空 = 不分组**，一行进一行出，只做「拍平 → 嵌套对象」整形 |
+| `ref` | 叶子字段引用哪个结果列（列名即 SQL 的 AS 别名） |
+| `object` | 一对一：取组内第一行；该行相关列全 NULL 时输出 `null`（不是空对象） |
+| `array` | 一对多：组内所有行变成数组；`array.key` 用来**给子行去重** |
+| `array.key` | 一个父 join 两个一对多子表会产生笛卡尔积，重复子行靠它去掉 |
+
+要点与边界：
+
+- **`columns` 仍然是扁平结果列**（决定 Scan 顺序），`nest` 只做投影，不参与扫描。
+- 折叠需要把结果读完再吐（按 key 分组），内存受 `max_rows` 约束；单个数组另有 1000 个子对象上限
+  （`core.MaxNestChildren`）。**不要拿它折叠几十万行**，用 `{{if}}` 加过滤条件缩小范围。
+- 嵌套结果只能 `Scan` 到 `*map[string]any`（或直接 `Row()` / JSON 输出）；
+  `Scan(&struct)` 是给扁平结果用的。
+- `nest` 对 HTTP 源同样生效：先按列声明从 JSON 里取值成扁平行，再折叠。
+- 校验在 `PUT /datasets` 时就做：`ref` 不能为空、字段必须 ref/object/array 三选一、
+  层级不超过 4 层、`array` 必须有 `fields`。
+
+Go 侧等价写法：
+
+```go
+ds.WithDataSet("crm.orderDetail",
+    ds.SQL("crm", sqlText),
+    ds.Columns(ds.Col("order_id", ds.Int64), ds.Col("sku", ds.String), ds.Col("qty", ds.Int64)),
+    ds.Nest(&ds.NestSpec{
+        Key: []string{"order_id"},
+        Fields: []ds.NestField{
+            {Name: "id", Ref: "order_id"},
+            {Name: "items", Array: &ds.NestArray{
+                Key:    []string{"sku"},
+                Fields: []ds.NestField{{Name: "sku", Ref: "sku"}, {Name: "qty", Ref: "qty"}},
+            }},
+        },
+    }),
+)
+```
+
 ## 错误分类
 
 ```go

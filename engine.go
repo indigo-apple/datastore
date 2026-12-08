@@ -149,11 +149,11 @@ func buildRuntime(cfg *engineConfig, rev int64, prev *runtime) (*runtime, error)
 
 // Engine 持有当前生效的一整套配置，支持原子热替换。
 type Engine struct {
-	cur      atomic.Pointer[runtime]
-	rev      atomic.Int64
-	hooks    Hooks
-	mu       sync.Mutex
-	closed   atomic.Bool
+	cur    atomic.Pointer[runtime]
+	rev    atomic.Int64
+	hooks  Hooks
+	mu     sync.Mutex
+	closed atomic.Bool
 }
 
 // New 构造引擎。默认惰性连接：不会主动连数据库。
@@ -228,6 +228,7 @@ func (e *Engine) Query(ctx context.Context, name string, p Params) (Cursor, erro
 		e.hooks.query(QueryEvent{DataSet: name, Source: d.Source, Rows: 0, Dur: time.Since(start), Rev: rt.rev, Err: err})
 		return nil, err
 	}
+	cur = d.Nest.Nest(cur) // 声明了 nest 就把扁平行折叠成嵌套结构
 	return &observedCursor{
 		Cursor: cur,
 		e:      e,
@@ -298,7 +299,7 @@ func (e *Engine) QuerySpec(ctx context.Context, d DataSetSpec, p Params) (Cursor
 		}
 		return nil, err
 	}
-	return &testCursor{Cursor: cur, cancel: cancel}, nil
+	return &testCursor{Cursor: def.Nest.Nest(cur), cancel: cancel}, nil
 }
 
 // testCursor 在 Close 时释放试跑用的超时 context。

@@ -196,6 +196,9 @@ func optionsFromSpec(d DataSetSpec) ([]DataSetOption, error) {
 	if strings.EqualFold(strings.TrimSpace(d.Overrun), "error") {
 		opts = append(opts, Overrun("error"))
 	}
+	if !d.Nest.IsZero() {
+		opts = append(opts, Nest(d.Nest))
+	}
 	return opts, nil
 }
 

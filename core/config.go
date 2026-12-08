@@ -112,6 +112,10 @@ type DataSetSpec struct {
 	MaxRows int          `json:"max_rows,omitempty"`
 	Timeout string       `json:"timeout,omitempty"` // 如 "10s"
 	Overrun string       `json:"overrun,omitempty"` // truncate|error
+
+	// Nest 把扁平结果（JOIN 出来的笛卡尔积）折叠成嵌套结构；
+	// 声明方式见 NestSpec。留空则原样返回扁平行。
+	Nest *NestSpec `json:"nest,omitempty"`
 }
 
 // ============================ 校验 ============================
@@ -258,7 +262,19 @@ func (d DataSetSpec) Validate() error {
 	if d.MaxRows < 0 {
 		return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "max_rows 不能为负")
 	}
+	if err := d.Nest.Validate(d.Name, flatColumnNames(d)); err != nil {
+		return err
+	}
 	return nil
+}
+
+// flatColumnNames 返回声明的扁平列名（nest 的 ref 通常引用它们）。
+func flatColumnNames(d DataSetSpec) []string {
+	out := make([]string, 0, len(d.Columns))
+	for _, c := range d.Columns {
+		out = append(out, c.Name)
+	}
+	return out
 }
 
 // QueryKind 决定 sql 还是 http。
