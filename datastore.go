@@ -86,6 +86,9 @@ type Source = core.Source
 // Driver 是完整的数据源实现接口（新增数据源时实现它）。
 type Driver = core.Driver
 
+// Pinger 是可选接口：实现它就能在管理台上「测试连接」。
+type Pinger = core.Pinger
+
 // Error 是 SDK 的统一错误类型。
 type Error = core.Error
 

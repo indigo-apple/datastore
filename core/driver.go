@@ -21,3 +21,11 @@ type Driver interface {
 	// Query 按 DataSet 定义与参数取数，返回流式游标。
 	Query(ctx context.Context, d *DataSet, p Params) (Cursor, error)
 }
+
+// Pinger 是可选接口：数据源可以实现它来做「测试连接」。
+//
+// 实现约定：真正建立一次连接（或发一次探测请求）并在失败时返回带原因的 error，
+// 成功的判定要尽量便宜——不要为了测试去跑一条业务查询。
+type Pinger interface {
+	Ping(ctx context.Context) error
+}

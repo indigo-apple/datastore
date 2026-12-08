@@ -17,15 +17,28 @@ type Spec struct {
 	DataSets []DataSetSpec `json:"datasets,omitempty"`
 }
 
-// SourceSpec 描述一个数据源连接。
+// SourceSpec 描述一个数据源。
 //
-//	mysql: name/type/dsn [+ pool/conn_max_life/check_conn]
-//	http : name/type/base_url [+ bearer/headers/pass_through_query/qps/max_retries/retry_base/client_timeout]
+// MySQL 有两种等价写法：
+//
+//	{"name":"mes","type":"mysql","host":"127.0.0.1","port":3308,
+//	 "user":"mes","password":"***","database":"mes_platform"}
+//	{"name":"mes","type":"mysql","dsn":"mes:pw@tcp(127.0.0.1:3308)/mes_platform"}
+//
+// 推荐结构化写法（UI 表单、可分别校验/测试）；dsn 保留兼容，两者都给时 dsn 优先。
 type SourceSpec struct {
 	Name string `json:"name"`
 	Type string `json:"type"` // mysql | http
 
-	// mysql
+	// mysql 结构化连接参数（推荐）
+	Host     string            `json:"host,omitempty"`
+	Port     int               `json:"port,omitempty"` // 0 = 3306
+	User     string            `json:"user,omitempty"`
+	Password string            `json:"password,omitempty"`
+	Database string            `json:"database,omitempty"`
+	Params   map[string]string `json:"params,omitempty"` // 附加 DSN 参数：charset / timeout / tls ...
+
+	// mysql 完整 DSN（兼容写法，优先于上面的结构化字段）
 	DSN         string `json:"dsn,omitempty"` // user:pass@tcp(host:3306)/db?charset=utf8mb4
 	Pool        int    `json:"pool,omitempty"`
 	ConnMaxLife string `json:"conn_max_life,omitempty"` // 如 "30m"
@@ -141,7 +154,14 @@ func (s SourceSpec) Validate() error {
 		return ErrfWrap(ErrConfig, "spec", "", s.Name, "source 缺少 type（mysql|http）")
 	case "mysql":
 		if strings.TrimSpace(s.DSN) == "" {
-			return ErrfWrap(ErrConfig, "spec", "", s.Name, "mysql source 缺少 dsn")
+			// 结构化写法：host + database 必填（user/password 视实例而定）
+			if strings.TrimSpace(s.Host) == "" || strings.TrimSpace(s.Database) == "" {
+				return ErrfWrap(ErrConfig, "spec", "", s.Name,
+					"mysql source 需要 dsn，或至少同时提供 host 与 database")
+			}
+		}
+		if s.Port < 0 || s.Port > 65535 {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "port 必须在 0-65535 之间（0 表示默认 3306）")
 		}
 		if s.Pool < 0 {
 			return ErrfWrap(ErrConfig, "spec", "", s.Name, "pool 不能为负")

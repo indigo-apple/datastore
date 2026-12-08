@@ -104,7 +104,9 @@ func TestSpecValidation(t *testing.T) {
 	}{
 		{"no name", `{"sources":[{"type":"mysql","dsn":"x"}]}`, "没有 name"},
 		{"bad type", `{"sources":[{"name":"a","type":"redis"}]}`, "不支持的 source type"},
-		{"no dsn", `{"sources":[{"name":"a","type":"mysql"}]}`, "缺少 dsn"},
+		{"no dsn", `{"sources":[{"name":"a","type":"mysql"}]}`, "需要 dsn，或至少同时提供 host 与 database"},
+		{"no database", `{"sources":[{"name":"a","type":"mysql","host":"127.0.0.1"}]}`, "host 与 database"},
+		{"bad port", `{"sources":[{"name":"a","type":"mysql","host":"h","database":"d","port":99999}]}`, "port 必须在"},
 		{"no base url", `{"sources":[{"name":"a","type":"http"}]}`, "缺少 base_url"},
 		{"no columns", `{"datasets":[{"name":"d","source":"s","sql":"SELECT 1"}]}`, "必须声明 columns"},
 		{"no sql and no path", `{"datasets":[{"name":"d","source":"s","columns":[{"name":"id"}]}]}`, "无法推断 kind"},
@@ -170,8 +172,12 @@ func TestExportMasksSecretsAndRoundTrips(t *testing.T) {
 
 	// WithSecrets：返回原始明文
 	raw := eng.Export(WithSecrets())
-	if !strings.Contains(raw.Sources[0].DSN, "p@ss") && !strings.Contains(raw.Sources[0].DSN, "p%40ss") {
-		t.Fatalf("WithSecrets 未返回原始 DSN: %s", raw.Sources[0].DSN)
+	// 明文导出以结构化字段为准（密码是 DSN 里的字面值，驱动不做转义）
+	if raw.Sources[0].Password != "p%40ss" && raw.Sources[0].Password != "p@ss" {
+		t.Fatalf("WithSecrets 未返回原始密码: %q", raw.Sources[0].Password)
+	}
+	if raw.Sources[0].Host != "10.0.0.5" || raw.Sources[0].Database != "erp" {
+		t.Fatalf("WithSecrets 结构化字段丢失: %+v", raw.Sources[0])
 	}
 	if raw.Sources[0].SecretsMasked {
 		t.Fatal("WithSecrets 不应标记脱敏")
@@ -247,5 +253,60 @@ func TestApplySpecFailureKeepsOldConfig(t *testing.T) {
 	}
 	if len(eng.Snapshot().DataSets) != 1 {
 		t.Fatal("失败后旧配置被破坏")
+	}
+}
+
+// TestStructuredMySQLSource 验证「host/port/user/password/database」写法：
+// 能拼出正确的连接串，导出时结构化字段可直接回填表单（密码脱敏）。
+func TestStructuredMySQLSource(t *testing.T) {
+	eng, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	sp := Spec{Sources: []SourceSpec{{
+		Name: "mes", Type: "mysql",
+		Host: "127.0.0.1", Port: 3308,
+		User: "mes", Password: "mes123456", Database: "mes_platform",
+		Params: map[string]string{"charset": "utf8mb4"},
+	}}}
+	if _, err := eng.ApplySpec(sp, ApplyMerge); err != nil {
+		t.Fatalf("结构化 source 应用失败: %v", err)
+	}
+
+	snap := eng.Snapshot()
+	if len(snap.Sources) != 1 || snap.Sources[0].Addr != "mysql://127.0.0.1:3308/mes_platform" {
+		t.Fatalf("snapshot = %+v", snap.Sources)
+	}
+
+	out := eng.Export()
+	if len(out.Sources) != 1 {
+		t.Fatalf("export = %+v", out.Sources)
+	}
+	s := out.Sources[0]
+	if s.Host != "127.0.0.1" || s.Port != 3308 || s.User != "mes" || s.Database != "mes_platform" {
+		t.Fatalf("结构化字段回填不全: %+v", s)
+	}
+	if s.Password != "***" {
+		t.Fatalf("密码必须脱敏: %q", s.Password)
+	}
+	if s.Params["charset"] != "utf8mb4" {
+		t.Fatalf("附加参数丢失: %+v", s.Params)
+	}
+
+	// 导出的（脱敏）配置本身必须是合法配置，方便填好密码后整份回灌
+	b, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseSpec(b); err != nil {
+		t.Fatalf("导出结果不能再解析: %v\n%s", err, b)
+	}
+
+	// 明文导出保留原文，便于整份迁移
+	raw := eng.Export(WithSecrets()).Sources[0]
+	if raw.Password != "mes123456" {
+		t.Fatalf("WithSecrets 未返回原密码: %q", raw.Password)
 	}
 }

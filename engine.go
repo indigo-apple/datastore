@@ -3,6 +3,7 @@ package datastore
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -153,7 +154,6 @@ type Engine struct {
 	hooks    Hooks
 	mu       sync.Mutex
 	closed   atomic.Bool
-	lastSpec atomic.Pointer[Spec] // 最近一次 ApplySpec 的原始配置（供 Export(WithSecrets)）
 }
 
 // New 构造引擎。默认惰性连接：不会主动连数据库。
@@ -241,6 +241,80 @@ func (e *Engine) Query(ctx context.Context, name string, p Params) (Cursor, erro
 	}, nil
 }
 
+// SourceDriver 返回已注册数据源的驱动（「测试已保存的数据源」等只读用途）。
+func (e *Engine) SourceDriver(name string) (Source, bool) {
+	rt := e.cur.Load()
+	if rt == nil {
+		return nil, false
+	}
+	ref, ok := rt.sources[name]
+	if !ok {
+		return nil, false
+	}
+	return ref.impl, true
+}
+
+// QuerySpec 用一份**未注册**的 DataSetSpec 对已注册的 source 试跑一次查询。
+//
+// 给「测试数据集」用：改完 SQL / 列定义可以先试跑看结果，满意了再 PUT /datasets。
+// 它不改变引擎配置，也不触发 OnQuery 钩子；返回的游标必须 Close。
+func (e *Engine) QuerySpec(ctx context.Context, d DataSetSpec, p Params) (Cursor, error) {
+	rt := e.cur.Load()
+	if rt == nil || e.closed.Load() {
+		return nil, core.Errf(ErrClosed, "query", d.Name, d.Source, nil)
+	}
+	if strings.TrimSpace(d.Name) == "" {
+		d.Name = "test"
+	}
+	opts, err := optionsFromSpec(d)
+	if err != nil {
+		return nil, err
+	}
+	def, err := buildDef(d.Name, opts)
+	if err != nil {
+		return nil, err
+	}
+	// 必须编译：SQL 模板 / HTTP 模板在这一步才就绪，否则 Query 会空指针。
+	if err := def.Compile(); err != nil {
+		return nil, core.ErrfWrap(ErrConfig, "query", d.Name, d.Source, "%v", err)
+	}
+	ref, ok := rt.sources[def.Source]
+	if !ok {
+		return nil, core.ErrfWrap(ErrNotFound, "query", def.Name, def.Source,
+			"数据源 %q 不存在", def.Source)
+	}
+	rt.wg.Add(1)
+	defer rt.wg.Done()
+
+	qctx := ctx
+	var cancel context.CancelFunc
+	if def.Timeout > 0 {
+		qctx, cancel = context.WithTimeout(ctx, def.Timeout)
+	}
+	cur, err := ref.impl.Query(qctx, def, p)
+	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
+		return nil, err
+	}
+	return &testCursor{Cursor: cur, cancel: cancel}, nil
+}
+
+// testCursor 在 Close 时释放试跑用的超时 context。
+type testCursor struct {
+	Cursor
+	cancel context.CancelFunc
+}
+
+func (c *testCursor) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
+	}
+	return c.Cursor.Close()
+}
+
 // observedCursor 在遍历结束 / Close 时触发 OnQuery。
 type observedCursor struct {
 	Cursor
@@ -312,7 +386,6 @@ func (e *Engine) Apply(opts ...EngineOption) (int64, error) {
 	}
 	e.cur.Store(rt)
 	e.rev.Store(newRev)
-	e.lastSpec.Store(nil) // 经过 Go 选项修改后，缓存的原 Spec 不再可信
 	go retire(prev)
 	e.hooks.reload(ReloadEvent{Rev: newRev, Added: diffNames(prev.sets, rt.sets),
 		Changed: changedNames(prev.sets, rt.sets),

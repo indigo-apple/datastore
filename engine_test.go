@@ -198,3 +198,61 @@ func TestEngineClose(t *testing.T) {
 		t.Fatalf("want ErrClosed, got %v", err)
 	}
 }
+
+// TestEngineQuerySpec 覆盖「试跑未注册的数据集」：不进配置、不触发钩子，
+// 但 SQL 模板必须被编译（漏掉 Compile 会在这里空指针）。
+func TestEngineQuerySpec(t *testing.T) {
+	eng, mock := newMockEngine(t)
+	now := time.Date(2026, 12, 8, 9, 30, 0, 0, time.UTC)
+	mock.ExpectQuery("SELECT id, amount, status, created_at FROM orders").
+		WithArgs("paid", 5).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "status", "created_at"}).
+			AddRow(int64(11), "9.90", "paid", now))
+
+	spec := DataSetSpec{
+		Name:   "tmp.orders",
+		Source: "m",
+		Kind:   "sql",
+		SQL:    "SELECT id, amount, status, created_at FROM orders WHERE 1=1 {{if .status}} AND status = :status {{end}} LIMIT :limit",
+		Columns: []ColumnSpec{
+			{Name: "id", Kind: "int64"},
+			{Name: "amount", Kind: "decimal"},
+			{Name: "status", Kind: "string"},
+			{Name: "create_time", Kind: "time"},
+		},
+		Params: []ParamSpec{{Name: "limit", Kind: "int64", Default: float64(5)}},
+	}
+	// 列名写错时应在扫描阶段报错，这里先用正确的列名
+	spec.Columns[3].Name = "created_at"
+
+	cur, err := eng.QuerySpec(context.Background(), spec, Params{"status": "paid"})
+	if err != nil {
+		t.Fatalf("QuerySpec: %v", err)
+	}
+	defer cur.Close()
+	if !cur.Next() {
+		t.Fatalf("期望 1 行, err=%v", cur.Err())
+	}
+	row := cur.Row()
+	if row["id"] != int64(11) || row["status"] != "paid" {
+		t.Fatalf("row = %+v", row)
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 试跑不改变引擎配置
+	if n := len(eng.Snapshot().DataSets); n != 1 {
+		t.Fatalf("试跑污染了配置: %d", n)
+	}
+
+	// 引用不存在的 source 会报错而不是 panic
+	if _, err := eng.QuerySpec(context.Background(), DataSetSpec{
+		Name: "x", Source: "ghost", SQL: "SELECT 1", Columns: []ColumnSpec{{Name: "id"}},
+	}, nil); err == nil {
+		t.Fatal("未知 source 应报错")
+	}
+}

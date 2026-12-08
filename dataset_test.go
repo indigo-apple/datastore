@@ -73,7 +73,7 @@ func TestOptParamValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(q, "LIMIT ?") || len(args) != 1 || args[0] != 10 {
+	if !strings.Contains(q, "LIMIT ?") || len(args) != 1 || args[0] != int64(10) {
 		t.Fatalf("q=%q args=%v", q, args)
 	}
 	_ = names

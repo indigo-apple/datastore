@@ -162,6 +162,11 @@ func (d *DataSet) Prepare(p Params) (Params, []string, error) {
 		if err := validateValue(d.Name, name, v, decl); err != nil {
 			return nil, nil, err
 		}
+		// 按声明类型归一化数值 / 布尔参数：JSON 里 5 会解成 float64，
+		// 直接塞给 MySQL 的 LIMIT ? 会被驱动拒绝（Incorrect arguments）。
+		if cv, ok := coerceParamValue(v, decl.Kind); ok {
+			eff[name] = cv
+		}
 	}
 	names := make([]string, 0, len(eff))
 	for k, v := range eff {
@@ -387,4 +392,33 @@ func SortStrings(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// coerceParamValue 按声明的参数类型归一化取值。
+//
+// 只处理数值与布尔：JSON 请求体里的数字都会解成 float64，而 MySQL 驱动
+// 要求 LIMIT ? 这类位置的参数是整型，否则报 Incorrect arguments。
+// 字符串 / 时间 / decimal 保持原样，避免改变已有的日期字符串比较语义。
+func coerceParamValue(v any, k Kind) (any, bool) {
+	switch k {
+	case Int64:
+		cv, err := toInt64(v)
+		if err != nil {
+			return nil, false
+		}
+		return cv, true
+	case Float64:
+		cv, err := toFloat64(v)
+		if err != nil {
+			return nil, false
+		}
+		return cv, true
+	case Bool:
+		cv, err := toBool(v)
+		if err != nil {
+			return nil, false
+		}
+		return cv, true
+	}
+	return nil, false
 }

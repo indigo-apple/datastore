@@ -31,7 +31,7 @@ func TestDataSetCompileBuildInfoSpec(t *testing.T) {
 	if !strings.Contains(q, "status = ?") || !strings.Contains(q, "LIMIT ?") {
 		t.Fatalf("sql = %q", q)
 	}
-	if len(args) != 2 || args[0] != "paid" || args[1] != 100 {
+	if len(args) != 2 || args[0] != "paid" || args[1] != int64(100) {
 		t.Fatalf("args = %v", args)
 	}
 	if len(eff) != 2 {
@@ -145,7 +145,7 @@ func TestDataSetPrepare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if eff["limit"] != 100 {
+	if eff["limit"] != int64(100) {
 		t.Fatalf("默认值未填充: %v", eff)
 	}
 	if len(names) != 2 { // from + limit（status 未传）

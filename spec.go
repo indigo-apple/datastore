@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/indigo-apple/datastore/core"
+	mysqlds "github.com/indigo-apple/datastore/sources/mysql"
 )
 
 // ApplyMode 决定 ApplySpec 是「增改」还是「整份替换」。
@@ -71,7 +72,22 @@ func sourceFromSpec(s SourceSpec) (Source, error) {
 		if s.CheckConn {
 			opts = append(opts, CheckConn(true))
 		}
-		return MySQL(s.DSN, opts...), nil
+		dsn := strings.TrimSpace(s.DSN)
+		if dsn == "" { // 结构化写法：拼出等价的 DSN
+			built, err := mysqlds.BuildDSN(mysqlds.Conn{
+				Host:     s.Host,
+				Port:     s.Port,
+				User:     s.User,
+				Password: s.Password,
+				Database: s.Database,
+				Params:   s.Params,
+			})
+			if err != nil {
+				return nil, core.ErrfWrap(ErrConfig, "spec", "", s.Name, "%v", err)
+			}
+			dsn = built
+		}
+		return MySQL(dsn, opts...), nil
 	default: // http
 		var opts []HTTPOption
 		if s.Bearer != "" {
@@ -185,6 +201,18 @@ func optionsFromSpec(d DataSetSpec) ([]DataSetOption, error) {
 
 // ============================ Apply / Export ============================
 
+// BuildSource 按 SourceSpec 构造一个**未注册**的数据源。
+//
+// 给「测试连接」用：先按表单里的参数建一个临时源、Ping 一次，确认可用再保存，
+// 避免把连不通的配置写进运行中的引擎。用完必须 Close。
+func BuildSource(s SourceSpec) (Source, error) {
+	if s.SecretsMasked {
+		return nil, core.ErrfWrap(ErrConfig, "spec", "", s.Name,
+			"该配置来自导出（密钥为 ***），请重新填写完整凭据")
+	}
+	return sourceFromSpec(s)
+}
+
 // ApplySpec 用一份 JSON 配置原子地更新引擎。
 //
 //	mode=ApplyMerge   只增改列出的项，其余保留
@@ -235,8 +263,6 @@ func (e *Engine) ApplySpec(sp Spec, mode ApplyMode) (int64, error) {
 	if err != nil {
 		return rev, err
 	}
-	stored := cloneSpec(sp)
-	e.lastSpec.Store(&stored)
 	return rev, nil
 }
 
@@ -261,11 +287,9 @@ func (e *Engine) Export(opts ...ExportOption) Spec {
 			o(&cfg)
 		}
 	}
-	if cfg.secrets {
-		if sp := e.lastSpec.Load(); sp != nil {
-			return cloneSpec(*sp)
-		}
-	}
+	// 注意：不要用 lastSpec 走捷径。ApplySpec 可能只提交了片段（PUT /sources、
+	// PUT /datasets 都是单条 merge），lastSpec 会变成"最后那一条"而不是整份配置，
+	// 持久化后就把别的 source/dataset 全丢了。整份配置一律从运行期重建。
 	rt := e.cur.Load()
 	if rt == nil {
 		return Spec{}
@@ -276,10 +300,21 @@ func (e *Engine) Export(opts ...ExportOption) Spec {
 	}
 	for name, ref := range rt.sources {
 		ss := SourceSpec{Name: name, Type: ref.impl.Type(), SecretsMasked: true}
-		if p, ok := ref.impl.(interface{ SpecMasked() SourceSpec }); ok {
-			ss = p.SpecMasked()
-			ss.Name = name
-			ss.SecretsMasked = true
+		switch {
+		case cfg.secrets:
+			// 要明文时优先问数据源要完整配置（持久化 / 整份迁移靠它，
+			// 否则把 *** 写进库里就等于把密码丢了）。
+			if p, ok := ref.impl.(interface{ SpecFull() SourceSpec }); ok {
+				ss = p.SpecFull()
+				ss.Name = name
+				ss.SecretsMasked = false
+			}
+		default:
+			if p, ok := ref.impl.(interface{ SpecMasked() SourceSpec }); ok {
+				ss = p.SpecMasked()
+				ss.Name = name
+				ss.SecretsMasked = true
+			}
 		}
 		out.Sources = append(out.Sources, ss)
 	}

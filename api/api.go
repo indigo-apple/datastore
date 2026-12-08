@@ -16,16 +16,20 @@
 //	PUT    /config?mode=merge|replace 整份应用配置（body 为 datastore.Spec 的 JSON）
 //	GET    /sources                  所有数据源（脱敏）
 //	PUT    /sources                  新增/替换一个数据源（body 为 SourceSpec）
+//	POST   /sources/test             用 body 里的 SourceSpec 测一次连通性（不保存）
 //	GET    /sources/{name}           单个数据源
 //	DELETE /sources/{name}           删除数据源（仍被引用则 409）
+//	POST   /sources/{name}/test      测试一个已保存的数据源
 //	GET    /datasets                 所有查询对象
 //	PUT    /datasets                 新增/替换一个查询对象（body 为 DataSetSpec）
+//	POST   /datasets/test            用 body 里的 {dataset,params,limit} 试跑（不保存）
 //	GET    /datasets/{name}          单个查询对象（配置 + 运行时信息）
 //	DELETE /datasets/{name}          删除查询对象
 //	POST   /datasets/{name}/query    以给定参数执行查询，返回若干行
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -51,6 +55,20 @@ type cfg struct {
 	maxRows  int
 	debugErr bool
 	cors     *corsRule
+	store    ConfigStore
+}
+
+// ConfigStore 是配置持久化后端（可选）。
+//
+// api 只负责「写成功后回写整份配置」；存在哪、怎么存由调用方决定
+// （内置实现见 store/mysqlstore）。
+type ConfigStore interface {
+	Save(ctx context.Context, spec ds.Spec) error
+}
+
+// WithStore 让每次配置变更成功后自动回写持久化后端。
+func WithStore(s ConfigStore) Option {
+	return func(c *cfg) { c.store = s }
 }
 
 // WithToken 要求所有请求带 Authorization: Bearer <token>。
@@ -99,11 +117,14 @@ func New(eng *ds.Engine, opts ...Option) http.Handler {
 
 	mux.HandleFunc("GET /sources", h.listSources)
 	mux.HandleFunc("PUT /sources", h.putSource)
+	mux.HandleFunc("POST /sources/test", h.testSource)
 	mux.HandleFunc("GET /sources/{name}", h.getSource)
 	mux.HandleFunc("DELETE /sources/{name}", h.deleteSource)
+	mux.HandleFunc("POST /sources/{name}/test", h.testSavedSource)
 
 	mux.HandleFunc("GET /datasets", h.listDataSets)
 	mux.HandleFunc("PUT /datasets", h.putDataSet)
+	mux.HandleFunc("POST /datasets/test", h.testDataSet)
 	mux.HandleFunc("GET /datasets/{name}", h.getDataSet)
 	mux.HandleFunc("DELETE /datasets/{name}", h.deleteDataSet)
 	if !c.noQuery {
@@ -137,6 +158,26 @@ func (h *handler) guard(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// persist 把当前生效配置（含明文凭据）回写到持久化后端。
+//
+// 先把变更应用到引擎、再落库：落库失败时配置已经生效，所以返回错误时必须
+// 明确告诉调用方"生效了但没存下来"，否则他会以为重启后还在。
+func (h *handler) persist(r *http.Request) error {
+	if h.cfg.store == nil {
+		return nil
+	}
+	return h.cfg.store.Save(r.Context(), h.eng.Export(ds.WithSecrets()))
+}
+
+// persistOrFail 落库失败时回 500 并说明配置已生效。
+func (h *handler) persistOrFail(w http.ResponseWriter, r *http.Request) bool {
+	if err := h.persist(r); err != nil {
+		writeErr(w, http.StatusInternalServerError, "配置已生效，但保存到数据库失败（重启会丢失）: "+err.Error())
+		return false
+	}
+	return true
 }
 
 // ============================ 查看 ============================
@@ -242,6 +283,9 @@ func (h *handler) putConfig(w http.ResponseWriter, r *http.Request) {
 		writeApplyErr(w, err, rev)
 		return
 	}
+	if !h.persistOrFail(w, r) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "mode": mode.String()})
 }
 
@@ -260,6 +304,9 @@ func (h *handler) putSource(w http.ResponseWriter, r *http.Request) {
 		writeApplyErr(w, err, rev)
 		return
 	}
+	if !h.persistOrFail(w, r) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name})
 }
 
@@ -274,6 +321,9 @@ func (h *handler) putDataSet(w http.ResponseWriter, r *http.Request) {
 		writeApplyErr(w, err, rev)
 		return
 	}
+	if !h.persistOrFail(w, r) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name})
 }
 
@@ -284,6 +334,9 @@ func (h *handler) deleteSource(w http.ResponseWriter, r *http.Request) {
 		writeApplyErr(w, err, rev)
 		return
 	}
+	if !h.persistOrFail(w, r) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "removed": name})
 }
 
@@ -292,6 +345,9 @@ func (h *handler) deleteDataSet(w http.ResponseWriter, r *http.Request) {
 	rev, err := h.eng.Apply(ds.RemoveDataSet(name))
 	if err != nil {
 		writeApplyErr(w, err, rev)
+		return
+	}
+	if !h.persistOrFail(w, r) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "removed": name})

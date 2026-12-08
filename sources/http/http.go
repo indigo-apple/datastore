@@ -38,6 +38,7 @@ type Source struct {
 	retryBase   time.Duration
 	check       bool
 	bucket      *bucket
+	lastStatus  int // 最近一次 Ping 的 HTTP 状态码
 }
 
 // New 构造一个 HTTP 数据源。base 如 https://api.example.com
@@ -130,6 +131,48 @@ func (s *Source) Describe() string {
 		return "http://<invalid-base>"
 	}
 	return s.base.Scheme + "://" + s.base.Host
+}
+
+// Ping 探测 base URL 是否可达：带上配置的鉴权头请求一次 base URL，
+// 只要拿到 HTTP 响应（< 500）就算连通——403/404 也说明网络和证书是通的。
+func (s *Source) Ping(ctx context.Context) error {
+	code, err := s.probe(ctx)
+	s.lastStatus = code
+	return err
+}
+
+// Status 返回最近一次 Ping 拿到的 HTTP 状态码（未探测或失败返回 0）。
+func (s *Source) Status() int { return s.lastStatus }
+
+// probe 发一次探测请求，返回状态码。
+func (s *Source) probe(ctx context.Context) (int, error) {
+	if s.baseErr != nil {
+		return 0, core.ErrfWrap(core.ErrConfig, "open", "", "http", "%v", s.baseErr)
+	}
+	if s.base == nil {
+		return 0, core.ErrfWrap(core.ErrConfig, "open", "", "http", "base URL 未设置")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base.String(), nil)
+	if err != nil {
+		return 0, core.ErrfWrap(core.ErrSourceUnavailable, "open", "", "http", "构造请求失败: %v", err)
+	}
+	if s.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+s.bearer)
+	}
+	for k, v := range s.headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return 0, core.ErrfWrap(core.ErrSourceUnavailable, "open", "", "http", "%v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 500 {
+		return resp.StatusCode, core.ErrfWrap(core.ErrSourceUnavailable, "open", "", "http",
+			"服务端返回 %d（网络可达但对方异常）", resp.StatusCode)
+	}
+	return resp.StatusCode, nil
 }
 
 // SpecMasked 导出脱敏后的配置（token / header 值替换为 ***）。
@@ -500,4 +543,21 @@ func (b *bucket) take(ctx context.Context) error {
 	}
 }
 
-var _ core.Driver = (*Source)(nil)
+// SpecFull 导出**含明文 token / header** 的配置（持久化用，勿写日志）。
+func (s *Source) SpecFull() core.SourceSpec {
+	out := s.SpecMasked()
+	out.Bearer = s.bearer
+	if len(s.headers) > 0 {
+		out.Headers = make(map[string]string, len(s.headers))
+		for k, v := range s.headers {
+			out.Headers[k] = v
+		}
+	}
+	out.SecretsMasked = false
+	return out
+}
+
+var (
+	_ core.Driver = (*Source)(nil)
+	_ core.Pinger = (*Source)(nil)
+)
