@@ -25,7 +25,8 @@ datastore/               引擎（New / Apply / Query / Snapshot）+ 配置 API�
 ├── core/                基础层：Params/Kind/Column、错误、游标、解码、SQL 模板、Pager、DataSet 定义
 ├── sources/mysql/       MySQL 连接器（连接池 / parseTime / 脱敏）
 ├── sources/http/        HTTP 连接器（Bearer / 限流 / 重试 / 分页 / JSON 取值）
-└── api/                 可选 HTTP 管理接口（查看与在线改配置、临时查询）
+├── store/mysqlstore/    可选：把配置持久化到 MySQL（版本化 DDL + 启动校验）
+└── api/                 可选 HTTP 管理接口（查看与在线改配置、临时查询、测试连接/试跑）
 ```
 
 依赖方向是单向的：`sources/* → core ← datastore`，引擎不认识具体连接器，
@@ -203,6 +204,9 @@ mux.Handle("/ds/", http.StripPrefix("/ds", api.New(eng,
 | PUT | `/sources` | 新增/替换一个数据源 |
 | DELETE | `/sources/{name}` | 删除（仍被 DataSet 引用 → 400） |
 | GET | `/datasets`、`/datasets/{name}` | 查看查询对象（含自动发现的参数） |
+| POST | `/sources/test` | 用 body 里的 `SourceSpec` 测一次连通性（**不保存**） |
+| POST | `/sources/{name}/test` | 测试已保存的数据源 |
+| POST | `/datasets/test` | body `{dataset,params,limit}` 试跑（**不保存**） |
 | PUT | `/datasets` | 新增/替换一个查询对象 |
 | DELETE | `/datasets/{name}` | 删除 |
 | POST | `/datasets/{name}/query` | 执行查询：body `{"params":{...},"limit":100}` |
@@ -293,6 +297,48 @@ ds.WithHooks(ds.Hooks{
 ## 一期不做的
 
 跨源 JOIN / 聚合、写入与事务、缓存层、配置持久化与 UI、SQL AST 自动删谓词（可选条件必须用 `{{if}}` 包裹）、PostgreSQL/Redis/Kafka（`core.Driver` 接口已留好）。
+
+## 配置持久化（可选，MySQL）
+
+引擎本身不存配置。要让「UI 里改的配置重启不丢」，用内置的 `store/mysqlstore`：
+
+```bash
+./datastore-server \
+    -mysql 'datastore:datastore123456@tcp(127.0.0.1:3308)/datastore?charset=utf8mb4' \
+    -token $DS_TOKEN
+```
+
+启动流程是固定的四步，任何一步失败都直接退出（不会带着残缺结构跑起来）：
+
+1. 连库（`PingContext`）
+2. **迁移**：按 `store/mysqlstore/ddl/000N_*.sql` 的序号补齐未执行的迁移，记到 `ds_schema_migrations`
+3. **校验**：把迁移里 `CREATE TABLE` 声明的表跟 `information_schema` 实际存在的表对比，缺一张就报错
+4. 从 `ds_config` 读配置 → `ApplySpec(replace)` 热加载
+
+之后每次通过 API 改配置（PUT/DELETE），都会把**整份** `Spec`（含明文凭据）原子写回 `ds_config` 一行；
+落库失败会明确返回「配置已生效，但保存到数据库失败（重启会丢失）」。
+
+表结构：
+
+| 表 | 作用 |
+|---|---|
+| `ds_config` | 一行（`id=1`）存整份配置 JSON，`rev` 每次写入 +1 |
+| `ds_schema_migrations` | 已执行的迁移序号，保证迁移幂等 |
+
+**加迁移的正确姿势**：新增 `ddl/0002_xxx.sql`（序号必须连续），里面只写增量 DDL；
+下次启动自动执行并校验。迁移文件一旦提交就不要改内容——已应用过的不会重跑。
+
+```bash
+# 只跑迁移和结构校验，不启动 HTTP
+./datastore-server -mysql '...' -migrate
+```
+
+集成测试（需要真库）：
+
+```bash
+DS_TEST_MYSQL_DSN='datastore:pw@tcp(127.0.0.1:3308)/datastore_test?charset=utf8mb4' \
+    go test ./store/... -v
+```
 
 ## 开发
 
