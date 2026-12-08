@@ -1,4 +1,4 @@
-package datastore
+package core
 
 import (
 	"database/sql"
@@ -38,7 +38,7 @@ type sqlCursor struct {
 	closed bool
 }
 
-func newSQLCursor(cols []Column, rows *sql.Rows) *sqlCursor {
+func NewSQLCursor(cols []Column, rows *sql.Rows) *sqlCursor {
 	names := make([]string, len(cols))
 	for i, c := range cols {
 		names[i] = c.Name
@@ -52,7 +52,7 @@ func (c *sqlCursor) Next() bool {
 	}
 	if !c.rows.Next() {
 		if err := c.rows.Err(); err != nil {
-			c.err = errf(ErrSourceUnavailable, "query", "", "", err)
+			c.err = Errf(ErrSourceUnavailable, "query", "", "", err)
 		}
 		return false
 	}
@@ -62,15 +62,15 @@ func (c *sqlCursor) Next() bool {
 		ptrs[i] = &raw[i]
 	}
 	if err := c.rows.Scan(ptrs...); err != nil {
-		c.err = errf(ErrSchemaMismatch, "query", "", "", err)
+		c.err = Errf(ErrSchemaMismatch, "query", "", "", err)
 		return false
 	}
 	vals := make([]any, len(raw))
 	row := make(Row, len(c.cols))
 	for i, col := range c.cols {
-		v, err := convert(raw[i], col.Kind)
+		v, err := Convert(raw[i], col.Kind)
 		if err != nil {
-			c.err = errfWrap(ErrSchemaMismatch, "query", "", "", "列 %s: %v", col.Name, err)
+			c.err = ErrfWrap(ErrSchemaMismatch, "query", "", "", "列 %s: %v", col.Name, err)
 			return false
 		}
 		vals[i] = v
@@ -82,7 +82,7 @@ func (c *sqlCursor) Next() bool {
 
 func (c *sqlCursor) Scan(dest any) error {
 	if c.row == nil {
-		return errfWrap(ErrSchemaMismatch, "scan", "", "", "尚未调用 Next 或已无数据")
+		return ErrfWrap(ErrSchemaMismatch, "scan", "", "", "尚未调用 Next 或已无数据")
 	}
 	return scanInto(dest, c.cols, c.vals)
 }
@@ -110,7 +110,7 @@ type sliceCursor struct {
 	row   Row
 }
 
-func newSliceCursor(cols []Column, rows [][]any) *sliceCursor {
+func NewSliceCursor(cols []Column, rows [][]any) *sliceCursor {
 	names := make([]string, len(cols))
 	for i, c := range cols {
 		names[i] = c.Name
@@ -133,7 +133,7 @@ func (c *sliceCursor) Next() bool {
 
 func (c *sliceCursor) Scan(dest any) error {
 	if c.cur == nil {
-		return errfWrap(ErrSchemaMismatch, "scan", "", "", "尚未调用 Next 或已无数据")
+		return ErrfWrap(ErrSchemaMismatch, "scan", "", "", "尚未调用 Next 或已无数据")
 	}
 	return scanInto(dest, c.cols, c.cur)
 }
@@ -149,7 +149,7 @@ type emptyCursor struct {
 	names []string
 }
 
-func newEmptyCursor(cols []Column) *emptyCursor {
+func NewEmptyCursor(cols []Column) *emptyCursor {
 	names := make([]string, len(cols))
 	for i, c := range cols {
 		names[i] = c.Name

@@ -1,4 +1,8 @@
-package datastore
+// Package http 提供基于 HTTP/JSON 的数据源连接器。
+//
+//	src := httpsrc.New("https://api.shop.com", httpsrc.Bearer(token), httpsrc.QPS(10))
+//	eng, _ := datastore.New(datastore.WithSource("shop", src), ...)
+package http
 
 import (
 	"bytes"
@@ -12,16 +16,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/indigo-apple/datastore/core"
 )
 
-// ============================ HTTP Source ============================
+// maxBodyBytes 单次响应上限 64MB。
+const maxBodyBytes = 64 << 20
 
-const maxBodyBytes = 64 << 20 // 单次响应上限 64MB
+// Option 是 HTTP Source 的构造选项。
+type Option func(*Source)
 
-// HTTPOption 是 HTTP Source 的构造选项。
-type HTTPOption func(*httpSource)
-
-type httpSource struct {
+// Source 是 HTTP 连接器：负责鉴权、限流、重试、分页翻页与 JSON 取值。
+type Source struct {
 	base        *url.URL
 	baseErr     error
 	client      *http.Client
@@ -34,9 +40,9 @@ type httpSource struct {
 	bucket      *bucket
 }
 
-// HTTP 构造一个 HTTP 数据源。base 如 https://api.example.com
-func HTTP(base string, opts ...HTTPOption) Source {
-	s := &httpSource{
+// New 构造一个 HTTP 数据源。base 如 https://api.example.com
+func New(base string, opts ...Option) *Source {
+	s := &Source{
 		client:     &http.Client{Timeout: 30 * time.Second},
 		headers:    map[string]string{},
 		maxRetries: 2,
@@ -44,7 +50,7 @@ func HTTP(base string, opts ...HTTPOption) Source {
 	}
 	u, err := url.Parse(base)
 	if err != nil {
-		s.baseErr = fmt.Errorf("%w: base URL 非法: %v", ErrConfig, err)
+		s.baseErr = fmt.Errorf("%w: base URL 非法: %v", core.ErrConfig, err)
 	} else {
 		s.base = u
 	}
@@ -57,24 +63,24 @@ func HTTP(base string, opts ...HTTPOption) Source {
 }
 
 // Bearer 设置 Authorization: Bearer <token>。
-func Bearer(token string) HTTPOption {
-	return func(s *httpSource) { s.bearer = token }
+func Bearer(token string) Option {
+	return func(s *Source) { s.bearer = token }
 }
 
 // Header 追加一个固定请求头。
-func Header(k, v string) HTTPOption {
-	return func(s *httpSource) { s.headers[k] = v }
+func Header(k, v string) Option {
+	return func(s *Source) { s.headers[k] = v }
 }
 
 // PassThroughQuery 打开参数透传：未被 QueryTpl 消费、且不是分页保留键的参数，
 // 会原样拼到 query string 上（SDK 不认识的参数也能用）。
-func PassThroughQuery(b bool) HTTPOption {
-	return func(s *httpSource) { s.passThrough = b }
+func PassThroughQuery(b bool) Option {
+	return func(s *Source) { s.passThrough = b }
 }
 
 // QPS 设置每秒请求上限（令牌桶），burst 为突发容量（默认 = QPS）。
-func QPS(perSecond float64) HTTPOption {
-	return func(s *httpSource) {
+func QPS(perSecond float64) Option {
+	return func(s *Source) {
 		if perSecond > 0 {
 			b := perSecond
 			if b < 1 {
@@ -86,8 +92,8 @@ func QPS(perSecond float64) HTTPOption {
 }
 
 // MaxRetries 设置重试次数（429 / 5xx / 网络错误），默认 2。
-func MaxRetries(n int) HTTPOption {
-	return func(s *httpSource) {
+func MaxRetries(n int) Option {
+	return func(s *Source) {
 		if n >= 0 {
 			s.maxRetries = n
 		}
@@ -95,8 +101,8 @@ func MaxRetries(n int) HTTPOption {
 }
 
 // RetryBase 设置指数退避基数（默认 300ms）。
-func RetryBase(d time.Duration) HTTPOption {
-	return func(s *httpSource) {
+func RetryBase(d time.Duration) Option {
+	return func(s *Source) {
 		if d > 0 {
 			s.retryBase = d
 		}
@@ -104,20 +110,31 @@ func RetryBase(d time.Duration) HTTPOption {
 }
 
 // HTTPClient 注入自定义 http.Client。
-func HTTPClient(c *http.Client) HTTPOption {
-	return func(s *httpSource) {
+func HTTPClient(c *http.Client) Option {
+	return func(s *Source) {
 		if c != nil {
 			s.client = c
 		}
 	}
 }
 
-func (s *httpSource) Type() string { return "http" }
-func (s *httpSource) Close() error { return nil }
+// Type 返回类型标识。
+func (s *Source) Type() string { return "http" }
+
+// Close 释放资源（HTTP 无长连接需要显式关闭）。
+func (s *Source) Close() error { return nil }
+
+// Describe 返回脱敏后的连接描述（不含 token / query）。
+func (s *Source) Describe() string {
+	if s.base == nil {
+		return "http://<invalid-base>"
+	}
+	return s.base.Scheme + "://" + s.base.Host
+}
 
 // SpecMasked 导出脱敏后的配置（token / header 值替换为 ***）。
-func (s *httpSource) SpecMasked() SourceSpec {
-	out := SourceSpec{Type: "http", PassThroughQuery: s.passThrough}
+func (s *Source) SpecMasked() core.SourceSpec {
+	out := core.SourceSpec{Type: "http", PassThroughQuery: s.passThrough}
 	if s.base != nil {
 		out.BaseURL = s.base.Scheme + "://" + s.base.Host + strings.TrimRight(s.base.Path, "/")
 	}
@@ -146,24 +163,17 @@ func (s *httpSource) SpecMasked() SourceSpec {
 	return out
 }
 
-// describe 返回脱敏后的连接描述（不含 token / query）。
-func (s *httpSource) describe() string {
-	if s.base == nil {
-		return "http://<invalid-base>"
-	}
-	return s.base.Scheme + "://" + s.base.Host
-}
-
-func (s *httpSource) query(ctx context.Context, d *dsDef, p Params) (Cursor, error) {
+// Query 执行 HTTP 类 DataSet 查询（含分页翻页）。
+func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (core.Cursor, error) {
 	if s.baseErr != nil {
 		return nil, s.baseErr
 	}
-	eff, _, err := d.prepare(p)
+	eff, _, err := d.Prepare(p)
 	if err != nil {
 		return nil, err
 	}
 
-	limit := d.pager.limitOf(eff)
+	limit := d.Pager.LimitOf(eff)
 	var (
 		cursor string
 		offset int
@@ -171,10 +181,7 @@ func (s *httpSource) query(ctx context.Context, d *dsDef, p Params) (Cursor, err
 		out    [][]any
 	)
 	seen := map[string]bool{}
-	maxPages := d.pager.maxPages
-	if maxPages <= 0 {
-		maxPages = 1
-	}
+	maxPages := d.Pager.MaxPageCount()
 
 	for i := 0; i < maxPages; i++ {
 		u, err := s.buildURL(d, eff, cursor, offset, page, limit)
@@ -187,54 +194,55 @@ func (s *httpSource) query(ctx context.Context, d *dsDef, p Params) (Cursor, err
 		}
 		root, err := decodeJSON(body)
 		if err != nil {
-			return nil, errfWrap(ErrSchemaMismatch, "query", d.name, "http", "响应不是合法 JSON: %v", err)
+			return nil, core.ErrfWrap(core.ErrSchemaMismatch, "query", d.Name, "http", "响应不是合法 JSON: %v", err)
 		}
-		recs, err := recordsOf(root, d.recordsPath, d.name)
+		recs, err := recordsOf(root, d.RecordsPath, d.Name)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, rec := range recs {
-			vals := make([]any, len(d.cols))
-			for j, c := range d.cols {
+			vals := make([]any, len(d.Cols))
+			for j, c := range d.Cols {
 				raw := getPath(rec, c.Path)
-				v, err := convert(raw, c.Kind)
+				v, err := core.Convert(raw, c.Kind)
 				if err != nil {
-					return nil, errfWrap(ErrSchemaMismatch, "query", d.name, "http",
+					return nil, core.ErrfWrap(core.ErrSchemaMismatch, "query", d.Name, "http",
 						"列 %s 转换失败: %v", c.Name, err)
 				}
 				vals[j] = v
 			}
 			out = append(out, vals)
 		}
-		if len(out) > d.maxRows {
-			if d.overflow == overflowError {
-				return nil, errfWrap(ErrTooManyRows, "query", d.name, "http",
-					"结果超过 MaxRows=%d（可调大 MaxRows 或改用 truncate）", d.maxRows)
+		if len(out) > d.MaxRows {
+			if d.Overflow == core.OverflowError {
+				return nil, core.ErrfWrap(core.ErrTooManyRows, "query", d.Name, "http",
+					"结果超过 MaxRows=%d（可调大 MaxRows 或改用 truncate）", d.MaxRows)
 			}
-			out = out[:d.maxRows]
+			out = out[:d.MaxRows]
 			break
 		}
 
 		// 下一页判定
-		switch d.pager.mode {
-		case pageNone:
+		switch d.Pager.Mode() {
+		case core.PageNone:
 			i = maxPages
-		case pageCursor:
-			next := strOf(getPath(root, d.pager.cursorField))
+		case core.PageCursor:
+			field, _ := d.Pager.Cursor()
+			next := strOf(getPath(root, field))
 			if next == "" || seen[next] {
 				i = maxPages
 				break
 			}
 			seen[next] = true
 			cursor = next
-		case pageOffset:
+		case core.PageOffset:
 			if len(recs) < limit {
 				i = maxPages
 				break
 			}
 			offset += limit
-		case pagePage:
+		case core.PagePage:
 			if len(recs) < limit {
 				i = maxPages
 				break
@@ -247,49 +255,50 @@ func (s *httpSource) query(ctx context.Context, d *dsDef, p Params) (Cursor, err
 	}
 
 	if out == nil {
-		return newEmptyCursor(d.cols), nil
+		return core.NewEmptyCursor(d.Cols), nil
 	}
-	return newSliceCursor(d.cols, out), nil
+	return core.NewSliceCursor(d.Cols, out), nil
 }
 
-func (s *httpSource) buildURL(d *dsDef, p Params, cursor string, offset, page, limit int) (string, error) {
-	path, err := renderPathTpl(d.path, p)
+func (s *Source) buildURL(d *core.DataSet, p core.Params, cursor string, offset, page, limit int) (string, error) {
+	path, err := core.RenderPathTpl(d.Path, p)
 	if err != nil {
-		return "", errf(err.(*Error).Kind, "query", d.name, "http", err)
+		return "", err
 	}
 	u := *s.base
 	u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(path, "/")
 
 	q := u.Query()
-	tplVals, consumed := renderQueryTpl(d.queryTpl, p)
+	tplVals, consumed := core.RenderQueryTpl(d.QueryTpl, p)
 	for k, vs := range tplVals {
 		for _, v := range vs {
 			q.Add(k, v)
 		}
 	}
 
-	switch d.pager.mode {
-	case pageCursor:
+	switch d.Pager.Mode() {
+	case core.PageCursor:
+		_, param := d.Pager.Cursor()
 		if cursor != "" {
-			q.Set(d.pager.cursorParam, cursor)
+			q.Set(param, cursor)
 		}
-		if d.pager.limitParam != "" {
-			q.Set(d.pager.limitParam, strconv.Itoa(limit))
+		if lp := d.Pager.LimitParam(); lp != "" {
+			q.Set(lp, strconv.Itoa(limit))
 		}
-	case pageOffset:
-		q.Set(d.pager.offsetParam, strconv.Itoa(offset))
-		q.Set(d.pager.limitParam, strconv.Itoa(limit))
-	case pagePage:
-		q.Set(d.pager.pageParam, strconv.Itoa(page))
-		q.Set(d.pager.limitParam, strconv.Itoa(limit))
+	case core.PageOffset:
+		q.Set(d.Pager.Offset(), strconv.Itoa(offset))
+		q.Set(d.Pager.LimitParam(), strconv.Itoa(limit))
+	case core.PagePage:
+		q.Set(d.Pager.Page(), strconv.Itoa(page))
+		q.Set(d.Pager.LimitParam(), strconv.Itoa(limit))
 	}
 
 	if s.passThrough {
 		for k, v := range p {
-			if v == nil || consumed[k] || isPagerKey(d.pager, k) {
+			if v == nil || consumed[k] || d.Pager.IsKey(k) {
 				continue
 			}
-			q.Set(k, valueString(v))
+			q.Set(k, core.ValueString(v))
 		}
 	}
 
@@ -297,20 +306,8 @@ func (s *httpSource) buildURL(d *dsDef, p Params, cursor string, offset, page, l
 	return u.String(), nil
 }
 
-func isPagerKey(p Pager, k string) bool {
-	switch p.mode {
-	case pageCursor:
-		return k == p.cursorParam || k == p.limitParam
-	case pageOffset:
-		return k == p.offsetParam || k == p.limitParam
-	case pagePage:
-		return k == p.pageParam || k == p.limitParam
-	}
-	return false
-}
-
 // do 执行一次请求，含限流与重试。
-func (s *httpSource) do(ctx context.Context, rawURL string, d *dsDef) ([]byte, error) {
+func (s *Source) do(ctx context.Context, rawURL string, d *core.DataSet) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= s.maxRetries; attempt++ {
 		if attempt > 0 {
@@ -318,17 +315,17 @@ func (s *httpSource) do(ctx context.Context, rawURL string, d *dsDef) ([]byte, e
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
-				return nil, errf(ErrTimeout, "query", d.name, "http", ctx.Err())
+				return nil, core.Errf(core.ErrTimeout, "query", d.Name, "http", ctx.Err())
 			}
 		}
 		if s.bucket != nil {
 			if err := s.bucket.take(ctx); err != nil {
-				return nil, errf(ErrTimeout, "query", d.name, "http", err)
+				return nil, core.Errf(core.ErrTimeout, "query", d.Name, "http", err)
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, d.method, rawURL, nil)
+		req, err := http.NewRequestWithContext(ctx, d.Method, rawURL, nil)
 		if err != nil {
-			return nil, errfWrap(ErrConfig, "query", d.name, "http", "构造请求失败: %v", err)
+			return nil, core.ErrfWrap(core.ErrConfig, "query", d.Name, "http", "构造请求失败: %v", err)
 		}
 		req.Header.Set("Accept", "application/json")
 		for k, v := range s.headers {
@@ -340,9 +337,9 @@ func (s *httpSource) do(ctx context.Context, rawURL string, d *dsDef) ([]byte, e
 
 		resp, err := s.client.Do(req)
 		if err != nil {
-			lastErr = classifyErr(err, "query", d.name, "http")
+			lastErr = core.ClassifyErr(err, "query", d.Name, "http")
 			if ctx.Err() != nil {
-				return nil, errf(ErrTimeout, "query", d.name, "http", ctx.Err())
+				return nil, core.Errf(core.ErrTimeout, "query", d.Name, "http", ctx.Err())
 			}
 			continue // 网络错误可重试
 		}
@@ -351,36 +348,36 @@ func (s *httpSource) do(ctx context.Context, rawURL string, d *dsDef) ([]byte, e
 		case resp.StatusCode == http.StatusTooManyRequests:
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
-			lastErr = errfWrap(ErrRateLimited, "query", d.name, "http",
+			lastErr = core.ErrfWrap(core.ErrRateLimited, "query", d.Name, "http",
 				"429: %s", strings.TrimSpace(string(body)))
 			continue
 		case resp.StatusCode >= 500:
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
-			lastErr = errfWrap(ErrSourceUnavailable, "query", d.name, "http",
+			lastErr = core.ErrfWrap(core.ErrSourceUnavailable, "query", d.Name, "http",
 				"%d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 			continue
 		case resp.StatusCode >= 400:
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
-			kind := ErrSourceUnavailable
+			kind := core.ErrSourceUnavailable
 			if resp.StatusCode == http.StatusNotFound {
-				kind = ErrNotFound
+				kind = core.ErrNotFound
 			}
-			return nil, errfWrap(kind, "query", d.name, "http",
+			return nil, core.ErrfWrap(kind, "query", d.Name, "http",
 				"%d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 		resp.Body.Close()
 		if err != nil {
-			lastErr = classifyErr(err, "query", d.name, "http")
+			lastErr = core.ClassifyErr(err, "query", d.Name, "http")
 			continue
 		}
 		return body, nil
 	}
 	if lastErr == nil {
-		lastErr = errf(ErrSourceUnavailable, "query", d.name, "http", nil)
+		lastErr = core.Errf(core.ErrSourceUnavailable, "query", d.Name, "http", nil)
 	}
 	return nil, lastErr
 }
@@ -407,7 +404,7 @@ func recordsOf(root any, path, dataset string) ([]any, error) {
 	}
 	arr, ok := node.([]any)
 	if !ok {
-		return nil, errfWrap(ErrSchemaMismatch, "query", dataset, "http",
+		return nil, core.ErrfWrap(core.ErrSchemaMismatch, "query", dataset, "http",
 			"记录路径 %q 不是数组（实际 %T）", path, node)
 	}
 	return arr, nil
@@ -502,3 +499,5 @@ func (b *bucket) take(ctx context.Context) error {
 		}
 	}
 }
+
+var _ core.Driver = (*Source)(nil)

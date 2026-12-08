@@ -6,13 +6,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/indigo-apple/datastore/core"
 )
 
 // ============================ 配置 ============================
 
 type engineConfig struct {
-	sources map[string]Source
-	sets    map[string]*dsDef
+	sources map[string]core.Driver
+	sets    map[string]*core.DataSet
 }
 
 // EngineOption 是 New / Apply 的选项。
@@ -28,12 +30,17 @@ func (f engineOptFunc) applyEngine(c *engineConfig) error { return f(c) }
 func WithSource(name string, s Source) EngineOption {
 	return engineOptFunc(func(c *engineConfig) error {
 		if name == "" {
-			return errfWrap(ErrConfig, "apply", "", "", "source 名字为空")
+			return core.ErrfWrap(ErrConfig, "apply", "", "", "source 名字为空")
 		}
 		if s == nil {
-			return errfWrap(ErrConfig, "apply", "", name, "source 为 nil")
+			return core.ErrfWrap(ErrConfig, "apply", "", name, "source 为 nil")
 		}
-		c.sources[name] = s
+		drv, ok := s.(core.Driver)
+		if !ok {
+			return core.ErrfWrap(ErrConfig, "apply", "", name,
+				"source %q 未实现 core.Driver（只能用 sources/ 下的连接器或自定义 Driver）", name)
+		}
+		c.sources[name] = drv
 		return nil
 	})
 }
@@ -81,30 +88,17 @@ func RemoveSource(name string) EngineOption {
 	})
 }
 
-func buildDef(name string, opts []DataSetOption) (*dsDef, error) {
-	d := newDSDef(name)
-	for _, o := range opts {
-		if o == nil {
-			continue
-		}
-		if err := o.apply(d); err != nil {
-			return nil, err
-		}
-	}
-	return d, nil
-}
-
 // ============================ Runtime ============================
 
 type sourceRef struct {
-	impl sourceImpl
+	impl core.Driver
 	refs atomic.Int32
 }
 
 type runtime struct {
 	rev     int64
 	sources map[string]*sourceRef
-	sets    map[string]*dsDef
+	sets    map[string]*core.DataSet
 	wg      sync.WaitGroup
 	closed  atomic.Bool
 }
@@ -122,33 +116,29 @@ func (r *runtime) close() {
 
 func buildRuntime(cfg *engineConfig, rev int64, prev *runtime) (*runtime, error) {
 	for name, d := range cfg.sets {
-		if d.name == "" {
-			d.name = name
+		if d.Name == "" {
+			d.Name = name
 		}
-		if _, ok := cfg.sources[d.source]; !ok {
-			return nil, errfWrap(ErrConfig, "apply", name, d.source,
-				"DataSet %q 引用了不存在的 source %q", name, d.source)
+		if _, ok := cfg.sources[d.Source]; !ok {
+			return nil, core.ErrfWrap(ErrConfig, "apply", name, d.Source,
+				"DataSet %q 引用了不存在的 source %q", name, d.Source)
 		}
 	}
 	for name, d := range cfg.sets {
-		if err := d.compile(); err != nil {
-			return nil, errfWrap(ErrConfig, "apply", name, d.source, "%v", err)
+		if err := d.Compile(); err != nil {
+			return nil, core.ErrfWrap(ErrConfig, "apply", name, d.Source, "%v", err)
 		}
 	}
 	rt := &runtime{rev: rev, sources: make(map[string]*sourceRef, len(cfg.sources)), sets: cfg.sets}
-	for name, s := range cfg.sources {
-		impl, ok := s.(sourceImpl)
-		if !ok {
-			return nil, errfWrap(ErrConfig, "apply", "", name, "source %q 不是内置实现（mysql/http）", name)
-		}
+	for name, drv := range cfg.sources {
 		if prev != nil {
-			if old, ok := prev.sources[name]; ok && old.impl == impl {
+			if old, ok := prev.sources[name]; ok && old.impl == drv {
 				old.refs.Add(1)
 				rt.sources[name] = old
 				continue
 			}
 		}
-		rt.sources[name] = &sourceRef{impl: impl, refs: atomic.Int32{}}
+		rt.sources[name] = &sourceRef{impl: drv}
 		rt.sources[name].refs.Store(1)
 	}
 	return rt, nil
@@ -168,7 +158,7 @@ type Engine struct {
 
 // New 构造引擎。默认惰性连接：不会主动连数据库。
 func New(opts ...EngineOption) (*Engine, error) {
-	cfg := &engineConfig{sources: map[string]Source{}, sets: map[string]*dsDef{}}
+	cfg := &engineConfig{sources: map[string]core.Driver{}, sets: map[string]*core.DataSet{}}
 	var hooks Hooks
 	for _, o := range opts {
 		if o == nil {
@@ -206,36 +196,36 @@ func (e *Engine) Rev() int64 { return e.rev.Load() }
 func (e *Engine) Query(ctx context.Context, name string, p Params) (Cursor, error) {
 	rt := e.cur.Load()
 	if rt == nil || e.closed.Load() {
-		return nil, errf(ErrClosed, "query", name, "", nil)
+		return nil, core.Errf(ErrClosed, "query", name, "", nil)
 	}
 	rt.wg.Add(1)
 	defer rt.wg.Done()
 	if rt.closed.Load() {
-		return nil, errfWrap(ErrClosed, "query", name, "", "该版本配置已退役，请重试")
+		return nil, core.ErrfWrap(ErrClosed, "query", name, "", "该版本配置已退役，请重试")
 	}
 	d, ok := rt.sets[name]
 	if !ok {
-		return nil, errfWrap(ErrNotFound, "query", name, "", "查询对象不存在")
+		return nil, core.ErrfWrap(ErrNotFound, "query", name, "", "查询对象不存在")
 	}
-	ref, ok := rt.sources[d.source]
+	ref, ok := rt.sources[d.Source]
 	if !ok {
-		return nil, errfWrap(ErrNotFound, "query", name, d.source, "source 不存在")
+		return nil, core.ErrfWrap(ErrNotFound, "query", name, d.Source, "source 不存在")
 	}
 
 	start := time.Now()
 	qctx := ctx
 	var cancel context.CancelFunc
-	if d.timeout > 0 {
-		qctx, cancel = context.WithTimeout(ctx, d.timeout)
+	if d.Timeout > 0 {
+		qctx, cancel = context.WithTimeout(ctx, d.Timeout)
 	}
 
-	cur, err := ref.impl.query(qctx, d, p)
+	cur, err := ref.impl.Query(qctx, d, p)
 	if err != nil {
 		if cancel != nil {
 			cancel()
 		}
-		e.hooks.fail(ErrorEvent{Op: "query", DataSet: name, Source: d.source, Err: err, Rev: rt.rev})
-		e.hooks.query(QueryEvent{DataSet: name, Source: d.source, Rows: 0, Dur: time.Since(start), Rev: rt.rev, Err: err})
+		e.hooks.fail(ErrorEvent{Op: "query", DataSet: name, Source: d.Source, Err: err, Rev: rt.rev})
+		e.hooks.query(QueryEvent{DataSet: name, Source: d.Source, Rows: 0, Dur: time.Since(start), Rev: rt.rev, Err: err})
 		return nil, err
 	}
 	return &observedCursor{
@@ -244,7 +234,7 @@ func (e *Engine) Query(ctx context.Context, name string, p Params) (Cursor, erro
 		cancel: cancel,
 		ev: QueryEvent{
 			DataSet: name,
-			Source:  d.source,
+			Source:  d.Source,
 			Rev:     rt.rev,
 		},
 		start: start,
@@ -294,10 +284,13 @@ func (e *Engine) Apply(opts ...EngineOption) (int64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed.Load() {
-		return 0, errf(ErrClosed, "apply", "", "", nil)
+		return 0, core.Errf(ErrClosed, "apply", "", "", nil)
 	}
 	prev := e.cur.Load()
-	cfg := &engineConfig{sources: make(map[string]Source, len(prev.sources)), sets: make(map[string]*dsDef, len(prev.sets))}
+	cfg := &engineConfig{
+		sources: make(map[string]core.Driver, len(prev.sources)),
+		sets:    make(map[string]*core.DataSet, len(prev.sets)),
+	}
 	for k, s := range prev.sources {
 		cfg.sources[k] = s.impl
 	}
@@ -341,7 +334,7 @@ func retire(rt *runtime) {
 	rt.close()
 }
 
-func diffNames(a, b map[string]*dsDef) []string {
+func diffNames(a, b map[string]*core.DataSet) []string {
 	var out []string
 	for k := range b {
 		if _, ok := a[k]; !ok {
@@ -352,7 +345,7 @@ func diffNames(a, b map[string]*dsDef) []string {
 	return out
 }
 
-func changedNames(a, b map[string]*dsDef) []string {
+func changedNames(a, b map[string]*core.DataSet) []string {
 	var out []string
 	for k, nb := range b {
 		ob, ok := a[k]
@@ -408,12 +401,12 @@ func (e *Engine) Snapshot() Snapshot {
 		s.Sources = append(s.Sources, SourceInfo{
 			Name: name,
 			Type: ref.impl.Type(),
-			Addr: ref.impl.describe(),
+			Addr: ref.impl.Describe(),
 		})
 	}
 	sort.Slice(s.Sources, func(i, j int) bool { return s.Sources[i].Name < s.Sources[j].Name })
 	for _, d := range rt.sets {
-		s.DataSets = append(s.DataSets, d.info(rt.rev))
+		s.DataSets = append(s.DataSets, d.Info(rt.rev))
 	}
 	sort.Slice(s.DataSets, func(i, j int) bool { return s.DataSets[i].Name < s.DataSets[j].Name })
 	return s

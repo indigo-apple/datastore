@@ -1,4 +1,4 @@
-package datastore
+package core
 
 import (
 	"bytes"
@@ -9,17 +9,17 @@ import (
 	"text/template"
 )
 
-// sqlTemplate 是编译好的 SQL 模板。每个 DataSet 一份，持有自己的排序白名单。
-type sqlTemplate struct {
+// SQLTemplate 是编译好的 SQL 模板。每个 DataSet 一份，持有自己的排序白名单。
+type SQLTemplate struct {
 	tmpl      *template.Template
 	whitelist map[string]string
 }
 
-// compileSQLTemplate 解析 SQL 模板。
+// CompileSQLTemplate 解析 SQL 模板。
 // 模板只允许两种函数：
 //   - hasKey . "name" —— 判断参数键是否存在（用于 limit=0 这类 falsy 值）
 //   - order "key"     —— 排序白名单查表，未命中直接报 ErrParamInvalid
-func compileSQLTemplate(name, text string, whitelist map[string]string) (*sqlTemplate, error) {
+func CompileSQLTemplate(name, text string, whitelist map[string]string) (*SQLTemplate, error) {
 	funcs := template.FuncMap{
 		"hasKey": func(p Params, k string) bool {
 			v, ok := p[k]
@@ -30,7 +30,7 @@ func compileSQLTemplate(name, text string, whitelist map[string]string) (*sqlTem
 			sql, ok := whitelist[key]
 			if !ok {
 				return "", fmt.Errorf("%w: 排序键 %q 不在白名单（可用: %s）",
-					ErrParamInvalid, key, strings.Join(sortedKeys(whitelist), ", "))
+					ErrParamInvalid, key, strings.Join(SortedKeys(whitelist), ", "))
 			}
 			return sql, nil
 		},
@@ -39,10 +39,11 @@ func compileSQLTemplate(name, text string, whitelist map[string]string) (*sqlTem
 	if err != nil {
 		return nil, fmt.Errorf("%w: SQL 模板语法错误: %v", ErrConfig, err)
 	}
-	return &sqlTemplate{tmpl: t, whitelist: whitelist}, nil
+	return &SQLTemplate{tmpl: t, whitelist: whitelist}, nil
 }
 
-func (t *sqlTemplate) render(p Params) (string, error) {
+// Render 渲染模板。
+func (t *SQLTemplate) Render(p Params) (string, error) {
 	if p == nil {
 		p = Params{}
 	}
@@ -55,20 +56,20 @@ func (t *sqlTemplate) render(p Params) (string, error) {
 
 // ============================ 占位符扫描 ============================
 
-// seg 是 SQL 文本的一段：text 为原文，name 非空表示这里是一个 :name 占位符。
-type seg struct {
-	text string
-	name string
+// Seg 是 SQL 文本的一段：Text 为原文，Name 非空表示这里是一个 :name 占位符。
+type Seg struct {
+	Text string
+	Name string
 }
 
-// splitPlaceholders 扫描 SQL，找出 :name 占位符。
+// SplitPlaceholders 扫描 SQL，找出 :name 占位符。
 // 会跳过字符串字面量（'...' "..." `...`）、行注释（-- #）、块注释（/* */）与 ::cast。
-func splitPlaceholders(q string) []seg {
-	var segs []seg
+func SplitPlaceholders(q string) []Seg {
+	var segs []Seg
 	var sb strings.Builder
 	flush := func() {
 		if sb.Len() > 0 {
-			segs = append(segs, seg{text: sb.String()})
+			segs = append(segs, Seg{Text: sb.String()})
 			sb.Reset()
 		}
 	}
@@ -95,7 +96,7 @@ func splitPlaceholders(q string) []seg {
 				}
 				i++
 			}
-			sb.WriteString(q[start:min(i, n)])
+			sb.WriteString(q[start:minInt(i, n)])
 		case c == '-' && i+1 < n && q[i+1] == '-':
 			j := strings.IndexByte(q[i:], '\n')
 			if j < 0 {
@@ -129,7 +130,7 @@ func splitPlaceholders(q string) []seg {
 				j++
 			}
 			flush()
-			segs = append(segs, seg{name: q[i+1 : j]})
+			segs = append(segs, Seg{Name: q[i+1 : j]})
 			i = j
 		default:
 			sb.WriteByte(c)
@@ -148,23 +149,23 @@ func isIdentPart(b byte) bool {
 	return isIdentStart(b) || (b >= '0' && b <= '9')
 }
 
-// bindSQL 把 :name 占位符替换成 ?，并把参数按出现顺序展开。
+// BindSQL 把 :name 占位符替换成 ?，并把参数按出现顺序展开。
 //   - 普通值     → 1 个 ?
 //   - slice/数组 → n 个 ?（IN 列表）
 //   - 空列表     → NULL（IN (NULL)，不报错，返回空结果）
 //   - 缺失 / nil → ErrParamMissing，并提示用 {{if .name}} 包裹
-func bindSQL(segs []seg, p Params, dataset string) (string, []any, error) {
+func BindSQL(segs []Seg, p Params, dataset string) (string, []any, error) {
 	var sb strings.Builder
 	args := make([]any, 0, 8)
 	for _, s := range segs {
-		if s.name == "" {
-			sb.WriteString(s.text)
+		if s.Name == "" {
+			sb.WriteString(s.Text)
 			continue
 		}
-		v, ok := p[s.name]
+		v, ok := p[s.Name]
 		if !ok || v == nil {
-			return "", nil, errfWrap(ErrParamMissing, "query", dataset, "",
-				"占位符 :%s 没有对应参数；若该条件可选，请用 {{if .%s}} 包裹", s.name, s.name)
+			return "", nil, ErrfWrap(ErrParamMissing, "query", dataset, "",
+				"占位符 :%s 没有对应参数；若该条件可选，请用 {{if .%s}} 包裹", s.Name, s.Name)
 		}
 		if vals, isList := asList(v); isList {
 			if len(vals) == 0 {
@@ -202,7 +203,8 @@ func asList(v any) ([]any, bool) {
 	return out, true
 }
 
-func sortedKeys(m map[string]string) []string {
+// SortedKeys 返回 map 的有序键。
+func SortedKeys(m map[string]string) []string {
 	ks := make([]string, 0, len(m))
 	for k := range m {
 		ks = append(ks, k)
@@ -211,7 +213,7 @@ func sortedKeys(m map[string]string) []string {
 	return ks
 }
 
-func min(a, b int) int {
+func minInt(a, b int) int {
 	if a < b {
 		return a
 	}

@@ -1,4 +1,4 @@
-package datastore
+package core
 
 import (
 	"encoding/json"
@@ -23,7 +23,7 @@ var timeLayouts = []string{
 }
 
 // convert 把底层驱动 / JSON 解出的原始值转换成 Column.Kind 指定的类型。
-func convert(v any, k Kind) (any, error) {
+func Convert(v any, k Kind) (any, error) {
 	if v == nil {
 		return nil, nil
 	}
@@ -204,11 +204,11 @@ func parseTime(s string) (time.Time, error) {
 // 支持：*struct（按列名匹配字段，忽略大小写与下划线）、*map[string]any、*[]any。
 func scanInto(dest any, cols []Column, vals []any) error {
 	if dest == nil {
-		return errfWrap(ErrSchemaMismatch, "scan", "", "", "目标为 nil")
+		return ErrfWrap(ErrSchemaMismatch, "scan", "", "", "目标为 nil")
 	}
 	rv := reflect.ValueOf(dest)
 	if rv.Kind() != reflect.Ptr || rv.IsNil() {
-		return errfWrap(ErrSchemaMismatch, "scan", "", "", "目标必须是非 nil 指针，收到 %T", dest)
+		return ErrfWrap(ErrSchemaMismatch, "scan", "", "", "目标必须是非 nil 指针，收到 %T", dest)
 	}
 	elem := rv.Elem()
 
@@ -217,7 +217,7 @@ func scanInto(dest any, cols []Column, vals []any) error {
 		return scanToStruct(elem, cols, vals)
 	case reflect.Map:
 		if elem.Type().Key().Kind() != reflect.String {
-			return errfWrap(ErrSchemaMismatch, "scan", "", "", "map 的键必须是 string")
+			return ErrfWrap(ErrSchemaMismatch, "scan", "", "", "map 的键必须是 string")
 		}
 		if elem.IsNil() {
 			elem.Set(reflect.MakeMap(elem.Type()))
@@ -243,7 +243,7 @@ func scanInto(dest any, cols []Column, vals []any) error {
 		elem.Set(reflect.ValueOf(row))
 		return nil
 	default:
-		return errfWrap(ErrSchemaMismatch, "scan", "", "", "不支持的目标类型 %T", dest)
+		return ErrfWrap(ErrSchemaMismatch, "scan", "", "", "不支持的目标类型 %T", dest)
 	}
 }
 
@@ -255,7 +255,7 @@ func scanToStruct(sv reflect.Value, cols []Column, vals []any) error {
 			continue // 目标 struct 没有这个字段：忽略
 		}
 		if err := setValue(sv.FieldByIndex(fi), vals[i]); err != nil {
-			return errfWrap(ErrSchemaMismatch, "scan", "", "", "列 %s: %v", c.Name, err)
+			return ErrfWrap(ErrSchemaMismatch, "scan", "", "", "列 %s: %v", c.Name, err)
 		}
 	}
 	return nil

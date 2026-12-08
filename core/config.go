@@ -1,0 +1,301 @@
+package core
+
+import (
+	"strings"
+	"time"
+)
+
+// ============================ 配置模型（JSON） ============================
+//
+// 这一层把「配置即代码」里的 Source / DataSet 描述成可 JSON 序列化的结构，
+// 让配置可以从 HTTP 请求体、数据库、配置中心等任意来源加载。
+// 引擎侧提供 ParseSpec / ApplySpec / Export（见 datastore 包）。
+
+// Spec 是一整套配置：若干数据源 + 若干查询对象。
+type Spec struct {
+	Sources  []SourceSpec  `json:"sources,omitempty"`
+	DataSets []DataSetSpec `json:"datasets,omitempty"`
+}
+
+// SourceSpec 描述一个数据源连接。
+//
+//	mysql: name/type/dsn [+ pool/conn_max_life/check_conn]
+//	http : name/type/base_url [+ bearer/headers/pass_through_query/qps/max_retries/retry_base/client_timeout]
+type SourceSpec struct {
+	Name string `json:"name"`
+	Type string `json:"type"` // mysql | http
+
+	// mysql
+	DSN         string `json:"dsn,omitempty"` // user:pass@tcp(host:3306)/db?charset=utf8mb4
+	Pool        int    `json:"pool,omitempty"`
+	ConnMaxLife string `json:"conn_max_life,omitempty"` // 如 "30m"
+	CheckConn   bool   `json:"check_conn,omitempty"`
+
+	// http
+	BaseURL          string            `json:"base_url,omitempty"`
+	Bearer           string            `json:"bearer,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	PassThroughQuery bool              `json:"pass_through_query,omitempty"`
+	QPS              float64           `json:"qps,omitempty"`
+	MaxRetries       *int              `json:"max_retries,omitempty"`
+	RetryBase        string            `json:"retry_base,omitempty"`
+	ClientTimeout    string            `json:"client_timeout,omitempty"`
+
+	// SecretsMasked 为 true 表示本结构来自 Export()，敏感字段已被替换成 "***"，
+	// 不能直接再次用于 ApplySpec。
+	SecretsMasked bool `json:"secrets_masked,omitempty"`
+}
+
+// ColumnSpec 声明一列结果字段。
+type ColumnSpec struct {
+	Name string `json:"name"`
+	Kind string `json:"kind,omitempty"` // any|string|int64|float64|bool|time|decimal|json
+	Path string `json:"path,omitempty"` // 仅 HTTP：JSON 取值路径 a.b.0.c
+}
+
+// ParamSpec 可选地声明一个查询参数（不声明也能用，SQL 中 :name 会自动发现）。
+type ParamSpec struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind,omitempty"`
+	Required bool     `json:"required,omitempty"`
+	Default  any      `json:"default,omitempty"`
+	Enum     []string `json:"enum,omitempty"`
+	Min      *float64 `json:"min,omitempty"`
+	Max      *float64 `json:"max,omitempty"`
+}
+
+// PagerSpec 描述 HTTP 分页策略。
+type PagerSpec struct {
+	Mode        string `json:"mode"` // cursor|offset|page
+	CursorField string `json:"cursor_field,omitempty"`
+	CursorParam string `json:"cursor_param,omitempty"`
+	OffsetParam string `json:"offset_param,omitempty"`
+	PageParam   string `json:"page_param,omitempty"`
+	LimitParam  string `json:"limit_param,omitempty"`
+	MaxPages    int    `json:"max_pages,omitempty"`
+}
+
+// DataSetSpec 描述一个查询对象。
+type DataSetSpec struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
+	Kind   string `json:"kind,omitempty"` // sql|http，留空则按 sql/path 推断
+
+	// SQL
+	SQL           string            `json:"sql,omitempty"`
+	SortWhitelist map[string]string `json:"sort_whitelist,omitempty"`
+	StrictParams  bool              `json:"strict_params,omitempty"`
+
+	// HTTP
+	Method      string     `json:"method,omitempty"`
+	Path        string     `json:"path,omitempty"`
+	QueryTpl    string     `json:"query_tpl,omitempty"`
+	RecordsPath string     `json:"records_path,omitempty"`
+	Pager       *PagerSpec `json:"pager,omitempty"`
+
+	// 通用
+	Columns []ColumnSpec `json:"columns"`
+	Params  []ParamSpec  `json:"params,omitempty"`
+	MaxRows int          `json:"max_rows,omitempty"`
+	Timeout string       `json:"timeout,omitempty"` // 如 "10s"
+	Overrun string       `json:"overrun,omitempty"` // truncate|error
+}
+
+// ============================ 校验 ============================
+
+// ValidateSpec 做静态校验（不看引擎现状）：名称非空且唯一、必填字段存在、类型合法。
+func ValidateSpec(s Spec) error {
+	seen := map[string]bool{}
+	for i, src := range s.Sources {
+		if strings.TrimSpace(src.Name) == "" {
+			return ErrfWrap(ErrConfig, "spec", "", "", "第 %d 个 source 没有 name", i+1)
+		}
+		if seen[src.Name] {
+			return ErrfWrap(ErrConfig, "spec", "", src.Name, "source 名字重复")
+		}
+		seen[src.Name] = true
+		if err := src.Validate(); err != nil {
+			return err
+		}
+	}
+	dseen := map[string]bool{}
+	for i, d := range s.DataSets {
+		if strings.TrimSpace(d.Name) == "" {
+			return ErrfWrap(ErrConfig, "spec", "", "", "第 %d 个 dataset 没有 name", i+1)
+		}
+		if dseen[d.Name] {
+			return ErrfWrap(ErrConfig, "spec", d.Name, "", "dataset 名字重复")
+		}
+		dseen[d.Name] = true
+		if err := d.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate 校验单个 SourceSpec。
+func (s SourceSpec) Validate() error {
+	switch strings.ToLower(strings.TrimSpace(s.Type)) {
+	case "":
+		return ErrfWrap(ErrConfig, "spec", "", s.Name, "source 缺少 type（mysql|http）")
+	case "mysql":
+		if strings.TrimSpace(s.DSN) == "" {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "mysql source 缺少 dsn")
+		}
+		if s.Pool < 0 {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "pool 不能为负")
+		}
+		if _, err := OptDuration(s.ConnMaxLife, "conn_max_life"); err != nil {
+			return err
+		}
+	case "http":
+		if strings.TrimSpace(s.BaseURL) == "" {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "http source 缺少 base_url")
+		}
+		if s.QPS < 0 {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "qps 不能为负")
+		}
+		if _, err := OptDuration(s.RetryBase, "retry_base"); err != nil {
+			return err
+		}
+		if _, err := OptDuration(s.ClientTimeout, "client_timeout"); err != nil {
+			return err
+		}
+	default:
+		return ErrfWrap(ErrConfig, "spec", "", s.Name, "不支持的 source type %q（mysql|http）", s.Type)
+	}
+	return nil
+}
+
+// Validate 校验单个 DataSetSpec。
+func (d DataSetSpec) Validate() error {
+	if strings.TrimSpace(d.Source) == "" {
+		return ErrfWrap(ErrConfig, "spec", d.Name, "", "dataset 缺少 source")
+	}
+	if len(d.Columns) == 0 {
+		return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "dataset 必须声明 columns")
+	}
+	colSeen := map[string]bool{}
+	for i, c := range d.Columns {
+		if strings.TrimSpace(c.Name) == "" {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "第 %d 列没有 name", i+1)
+		}
+		if colSeen[c.Name] {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "列名重复: %s", c.Name)
+		}
+		colSeen[c.Name] = true
+		if _, err := ParseKind(c.Kind); err != nil {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "列 %s: %v", c.Name, err)
+		}
+	}
+	pSeen := map[string]bool{}
+	for _, p := range d.Params {
+		if strings.TrimSpace(p.Name) == "" {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "参数没有 name")
+		}
+		if pSeen[p.Name] {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "参数重复: %s", p.Name)
+		}
+		pSeen[p.Name] = true
+		if _, err := ParseKind(p.Kind); err != nil {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "参数 %s: %v", p.Name, err)
+		}
+		if p.Required && p.Default != nil {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "参数 %s 既是必填又有默认值", p.Name)
+		}
+		if p.Min != nil && p.Max != nil && *p.Min > *p.Max {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "参数 %s 的 min > max", p.Name)
+		}
+	}
+	if _, err := OptDuration(d.Timeout, "timeout"); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(d.Overrun)) {
+	case "", "truncate", "error":
+	default:
+		return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "overrun 只支持 truncate|error")
+	}
+	kind, err := d.QueryKind()
+	if err != nil {
+		return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "%v", err)
+	}
+	switch kind {
+	case SQLQuery:
+		if strings.TrimSpace(d.SQL) == "" {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "sql 类 dataset 缺少 sql")
+		}
+	case HTTPQuery:
+		if strings.TrimSpace(d.Path) == "" {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "http 类 dataset 缺少 path")
+		}
+		if d.Pager != nil {
+			if err := d.Pager.Validate(); err != nil {
+				return err
+			}
+		}
+	}
+	if d.MaxRows < 0 {
+		return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "max_rows 不能为负")
+	}
+	return nil
+}
+
+// QueryKind 决定 sql 还是 http。
+func (d DataSetSpec) QueryKind() (QueryKind, error) {
+	switch strings.ToLower(strings.TrimSpace(d.Kind)) {
+	case "", "auto":
+		if strings.TrimSpace(d.SQL) != "" {
+			return SQLQuery, nil
+		}
+		if strings.TrimSpace(d.Path) != "" {
+			return HTTPQuery, nil
+		}
+		return SQLQuery, ErrfWrap(ErrConfig, "spec", "", "", "无法推断 kind，请显式给 sql 或 path")
+	case "sql":
+		return SQLQuery, nil
+	case "http", "rest", "endpoint":
+		return HTTPQuery, nil
+	}
+	return SQLQuery, ErrfWrap(ErrConfig, "spec", "", "", "未知的 dataset kind %q（sql|http）", d.Kind)
+}
+
+// Validate 校验 PagerSpec。
+func (p PagerSpec) Validate() error {
+	switch strings.ToLower(strings.TrimSpace(p.Mode)) {
+	case "cursor":
+		if p.CursorField == "" || p.CursorParam == "" {
+			return ErrfWrap(ErrConfig, "spec", "", "", "cursor 分页需要 cursor_field 与 cursor_param")
+		}
+	case "offset":
+		if p.OffsetParam == "" || p.LimitParam == "" {
+			return ErrfWrap(ErrConfig, "spec", "", "", "offset 分页需要 offset_param 与 limit_param")
+		}
+	case "page":
+		if p.PageParam == "" || p.LimitParam == "" {
+			return ErrfWrap(ErrConfig, "spec", "", "", "page 分页需要 page_param 与 limit_param")
+		}
+	case "", "none":
+	default:
+		return ErrfWrap(ErrConfig, "spec", "", "", "pager.mode 只支持 cursor|offset|page")
+	}
+	if p.MaxPages < 0 {
+		return ErrfWrap(ErrConfig, "spec", "", "", "pager.max_pages 不能为负")
+	}
+	return nil
+}
+
+// OptDuration 解析可选时长字符串，空串返回 0。
+func OptDuration(s, field string) (time.Duration, error) {
+	if strings.TrimSpace(s) == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(s))
+	if err != nil {
+		return 0, ErrfWrap(ErrConfig, "spec", "", "", "%s 时长非法: %v", field, err)
+	}
+	if d <= 0 {
+		return 0, ErrfWrap(ErrConfig, "spec", "", "", "%s 必须 > 0", field)
+	}
+	return d, nil
+}

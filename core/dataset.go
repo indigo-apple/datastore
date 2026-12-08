@@ -1,0 +1,390 @@
+package core
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// ParamDecl 是「可选声明」的参数约束。参数本身不需要声明。
+type ParamDecl struct {
+	Kind     Kind
+	Required bool
+	Default  any
+	HasDef   bool
+	Enum     []string
+	Min      *float64
+	Max      *float64
+}
+
+// OverflowMode 超过 MaxRows 时的行为。
+type OverflowMode int
+
+const (
+	OverflowTruncate OverflowMode = iota
+	OverflowError
+)
+
+// DataSet 是一个查询对象的完整定义（编译前后都用这个结构）。
+//
+// 字段导出是为了让 sources/* 里的驱动能读到取数所需的一切；
+// 业务侧通常用 datastore 包的 SQL / Endpoint / Columns 等选项来构造，不直接改字段。
+type DataSet struct {
+	Name   string
+	Source string
+	Kind   QueryKind
+
+	// SQL
+	SQLText   string
+	Whitelist map[string]string
+	tmpl      *SQLTemplate
+
+	// HTTP
+	Method      string
+	Path        string
+	QueryTpl    string
+	RecordsPath string
+
+	Cols     []Column
+	colNames []string
+	MaxRows  int
+	Timeout  time.Duration
+	Strict   bool
+	Overflow OverflowMode
+	Decls    map[string]*ParamDecl
+	Pager    Pager
+}
+
+// NewDataSet 构造一个带默认值的 DataSet。
+func NewDataSet(name string) *DataSet {
+	return &DataSet{
+		Name:      name,
+		Method:    "GET",
+		MaxRows:   10000,
+		Timeout:   10 * time.Second,
+		Decls:     map[string]*ParamDecl{},
+		Overflow:  OverflowTruncate,
+		Whitelist: map[string]string{},
+	}
+}
+
+// ColNames 返回列名（按声明顺序）。
+func (d *DataSet) ColNames() []string { return d.colNames }
+
+// Compile 校验定义并编译模板。Apply 时对每个 DataSet 调用一次。
+func (d *DataSet) Compile() error {
+	if d.Name == "" {
+		return fmt.Errorf("%w: DataSet 名字为空", ErrConfig)
+	}
+	if d.Source == "" {
+		return fmt.Errorf("%w: DataSet %q 未指定 source", ErrConfig, d.Name)
+	}
+	if len(d.Cols) == 0 {
+		return fmt.Errorf("%w: DataSet %q 必须声明 Columns", ErrConfig, d.Name)
+	}
+	seen := make(map[string]bool, len(d.Cols))
+	d.colNames = d.colNames[:0]
+	for i := range d.Cols {
+		c := &d.Cols[i]
+		if c.Name == "" {
+			return fmt.Errorf("%w: DataSet %q 第 %d 列没有名字", ErrConfig, d.Name, i+1)
+		}
+		if seen[c.Name] {
+			return fmt.Errorf("%w: DataSet %q 列名重复: %s", ErrConfig, d.Name, c.Name)
+		}
+		seen[c.Name] = true
+		if c.Path == "" {
+			c.Path = c.Name
+		}
+		d.colNames = append(d.colNames, c.Name)
+	}
+
+	switch d.Kind {
+	case SQLQuery:
+		if strings.TrimSpace(d.SQLText) == "" {
+			return fmt.Errorf("%w: DataSet %q SQL 为空", ErrConfig, d.Name)
+		}
+		t, err := CompileSQLTemplate(d.Name, d.SQLText, d.Whitelist)
+		if err != nil {
+			return fmt.Errorf("dataset %s: %w", d.Name, err)
+		}
+		d.tmpl = t
+	case HTTPQuery:
+		if d.Path == "" {
+			return fmt.Errorf("%w: DataSet %q HTTP path 为空", ErrConfig, d.Name)
+		}
+		if d.QueryTpl != "" {
+			if err := ValidateQueryTpl(d.QueryTpl); err != nil {
+				return fmt.Errorf("dataset %s: %w", d.Name, err)
+			}
+		}
+	default:
+		return fmt.Errorf("%w: DataSet %q 没有取数定义（SQL 或 Endpoint）", ErrConfig, d.Name)
+	}
+
+	for name, decl := range d.Decls {
+		if name == "" {
+			return fmt.Errorf("%w: DataSet %q 参数名为空", ErrConfig, d.Name)
+		}
+		if decl.Required && decl.HasDef {
+			return fmt.Errorf("%w: DataSet %q 参数 %s 既是必填又有默认值", ErrConfig, d.Name, name)
+		}
+	}
+	return nil
+}
+
+// ============================ 参数准备与校验 ============================
+
+// Prepare 应用默认值并做声明级校验，返回副本与生效参数名（已排序，供 hook 用）。
+func (d *DataSet) Prepare(p Params) (Params, []string, error) {
+	if p == nil {
+		p = Params{}
+	}
+	eff := make(Params, len(p)+len(d.Decls))
+	for k, v := range p {
+		eff[k] = v
+	}
+	for name, decl := range d.Decls {
+		v, ok := eff[name]
+		if !ok || v == nil {
+			if decl.HasDef {
+				eff[name] = decl.Default
+				v = decl.Default
+				ok = true
+			} else if decl.Required {
+				return nil, nil, ErrfWrap(ErrParamMissing, "query", d.Name, "",
+					"必填参数 %s 未提供", name)
+			}
+		}
+		if !ok || v == nil {
+			continue
+		}
+		if err := validateValue(d.Name, name, v, decl); err != nil {
+			return nil, nil, err
+		}
+	}
+	names := make([]string, 0, len(eff))
+	for k, v := range eff {
+		if v != nil {
+			names = append(names, k)
+		}
+	}
+	return eff, names, nil
+}
+
+func validateValue(dataset, name string, v any, decl *ParamDecl) error {
+	if len(decl.Enum) > 0 {
+		s, _ := toString(v)
+		ss, _ := s.(string)
+		found := false
+		for _, e := range decl.Enum {
+			if e == ss {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ErrfWrap(ErrParamInvalid, "query", dataset, "",
+				"参数 %s=%q 不在允许值 %v 中", name, ss, decl.Enum)
+		}
+	}
+	if decl.Min != nil || decl.Max != nil {
+		f, err := toFloat64(v)
+		if err != nil {
+			return ErrfWrap(ErrParamInvalid, "query", dataset, "", "参数 %s 需要数值: %v", name, err)
+		}
+		fv := f.(float64)
+		if decl.Min != nil && fv < *decl.Min {
+			return ErrfWrap(ErrParamInvalid, "query", dataset, "", "参数 %s=%v 小于下限 %v", name, fv, *decl.Min)
+		}
+		if decl.Max != nil && fv > *decl.Max {
+			return ErrfWrap(ErrParamInvalid, "query", dataset, "", "参数 %s=%v 超过上限 %v", name, fv, *decl.Max)
+		}
+	}
+	return nil
+}
+
+// ============================ SQL 构建 ============================
+
+// BuildSQL 渲染模板 → 扫描占位符 → 绑定参数。
+func (d *DataSet) BuildSQL(p Params) (query string, args []any, effective []string, err error) {
+	eff, effective, err := d.Prepare(p)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	text, err := d.tmpl.Render(eff)
+	if err != nil {
+		return "", nil, nil, Errf(ErrParamInvalid, "query", d.Name, d.Source, err)
+	}
+	text = strings.TrimSpace(text)
+	segs := SplitPlaceholders(text)
+
+	if d.Strict {
+		allowed := make(map[string]bool, len(d.Decls))
+		for k := range d.Decls {
+			allowed[k] = true
+		}
+		for _, s := range segs {
+			if s.Name != "" {
+				allowed[s.Name] = true
+			}
+		}
+		for k := range eff {
+			if !allowed[k] {
+				return "", nil, nil, ErrfWrap(ErrParamUnknown, "query", d.Name, d.Source,
+					"严格模式下不允许未知参数 %q", k)
+			}
+		}
+	}
+
+	query, args, err = BindSQL(segs, eff, d.Name)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return query, args, effective, nil
+}
+
+// ============================ Snapshot DTO ============================
+
+// DataSetInfo 是 Snapshot 中单个 DataSet 的可读描述（脱敏）。
+type DataSetInfo struct {
+	Name     string   `json:"name"`
+	Source   string   `json:"source"`
+	Kind     string   `json:"kind"`
+	Params   []string `json:"params"`   // 自动发现的占位符 + 声明的参数
+	Declared []string `json:"declared"` // 显式 OptParam 的
+	Columns  []string `json:"columns"`
+	MaxRows  int      `json:"max_rows"`
+	Timeout  string   `json:"timeout"`
+	Strict   bool     `json:"strict"`
+	Pager    string   `json:"pager,omitempty"`
+	SQL      string   `json:"sql,omitempty"`
+	Path     string   `json:"path,omitempty"`
+	QueryTpl string   `json:"query_tpl,omitempty"`
+	Records  string   `json:"records_path,omitempty"`
+	Rev      int64    `json:"rev"`
+}
+
+// Info 生成 Snapshot 用的只读描述。
+func (d *DataSet) Info(rev int64) DataSetInfo {
+	params := map[string]bool{}
+	for k := range d.Decls {
+		params[k] = true
+	}
+	if d.Kind == SQLQuery && d.SQLText != "" {
+		// 这里直接扫原文，{{if}} 里的占位符也算进去
+		for _, s := range SplitPlaceholders(d.SQLText) {
+			if s.Name != "" {
+				params[s.Name] = true
+			}
+		}
+	}
+	if d.Kind == HTTPQuery {
+		for _, n := range QueryTplNames(d.QueryTpl) {
+			params[n] = true
+		}
+	}
+	declared := make([]string, 0, len(d.Decls))
+	for k := range d.Decls {
+		declared = append(declared, k)
+	}
+	SortStrings(declared)
+	ps := make([]string, 0, len(params))
+	for k := range params {
+		ps = append(ps, k)
+	}
+	SortStrings(ps)
+	return DataSetInfo{
+		Name:     d.Name,
+		Source:   d.Source,
+		Kind:     d.Kind.String(),
+		Params:   ps,
+		Declared: declared,
+		Columns:  append([]string(nil), d.colNames...),
+		MaxRows:  d.MaxRows,
+		Timeout:  d.Timeout.String(),
+		Strict:   d.Strict,
+		Pager:    d.Pager.String(),
+		SQL:      d.SQLText,
+		Path:     d.Path,
+		QueryTpl: d.QueryTpl,
+		Records:  d.RecordsPath,
+		Rev:      rev,
+	}
+}
+
+// Spec 把运行中的 DataSet 导出成 DataSetSpec。
+func (d *DataSet) Spec() DataSetSpec {
+	out := DataSetSpec{
+		Name:    d.Name,
+		Source:  d.Source,
+		Kind:    d.Kind.String(),
+		MaxRows: d.MaxRows,
+		Timeout: d.Timeout.String(),
+	}
+	if d.Overflow == OverflowError {
+		out.Overrun = "error"
+	}
+	switch d.Kind {
+	case SQLQuery:
+		out.SQL = d.SQLText
+		out.StrictParams = d.Strict
+		if len(d.Whitelist) > 0 {
+			out.SortWhitelist = make(map[string]string, len(d.Whitelist))
+			for k, v := range d.Whitelist {
+				out.SortWhitelist[k] = v
+			}
+		}
+	case HTTPQuery:
+		out.Method = d.Method
+		out.Path = d.Path
+		out.QueryTpl = d.QueryTpl
+		out.RecordsPath = d.RecordsPath
+		out.Pager = d.Pager.Spec()
+	}
+	for _, c := range d.Cols {
+		cs := ColumnSpec{Name: c.Name, Kind: c.Kind.String()}
+		if c.Path != "" && c.Path != c.Name {
+			cs.Path = c.Path
+		}
+		out.Columns = append(out.Columns, cs)
+	}
+	names := make([]string, 0, len(d.Decls))
+	for n := range d.Decls {
+		names = append(names, n)
+	}
+	SortStrings(names)
+	for _, n := range names {
+		decl := d.Decls[n]
+		ps := ParamSpec{Name: n}
+		if decl.Kind != Any {
+			ps.Kind = decl.Kind.String()
+		}
+		ps.Required = decl.Required
+		if decl.HasDef {
+			ps.Default = decl.Default
+		}
+		if len(decl.Enum) > 0 {
+			ps.Enum = append([]string(nil), decl.Enum...)
+		}
+		if decl.Min != nil {
+			v := *decl.Min
+			ps.Min = &v
+		}
+		if decl.Max != nil {
+			v := *decl.Max
+			ps.Max = &v
+		}
+		out.Params = append(out.Params, ps)
+	}
+	return out
+}
+
+// SortStrings 插入排序（小切片，避免再引 sort）。
+func SortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}

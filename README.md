@@ -12,11 +12,25 @@ import ds "github.com/indigo-apple/datastore"
 
 | 是 | 不是 |
 |---|---|
-| 一个 Go 库（SDK），嵌进调用方进程 | 不是服务、不是网关、没有 HTTP API |
+| 一个 Go 库（SDK），嵌进调用方进程 | 不是服务、不是网关（`api` 包只给你一个 handler，不监听端口） |
 | Source（连接/池/限流）+ DataSet（查询对象）两层 | 不做跨源 JOIN、聚合、写入、事务、CDC |
-| 配置用 Go 代码构造，运行期 `Apply` 热替换 | 不读配置文件、不持久化配置（`Snapshot` 只读） |
-| 查询实时打到源上，流式返回 | 不做鉴权（由调用方决定）、不存数据 |
+| 配置用 Go 代码或 JSON `Spec` 构造，运行期 `Apply` / `ApplySpec` 热替换 | 不读配置文件、不持久化配置（`Export` 只读） |
+| 查询实时打到源上，流式返回 | 不做鉴权（`api` 包给了可选 token）、不存数据 |
 | 参数完全动态：SQL 里 `:name` 自动发现 | 不做 ORM、不允许任意 SQL 拼接 |
+
+## 目录结构
+
+```
+datastore/               引擎（New / Apply / Query / Snapshot）+ 配置 API（Spec）
+├── core/                基础层：Params/Kind/Column、错误、游标、解码、SQL 模板、Pager、DataSet 定义
+├── sources/mysql/       MySQL 连接器（连接池 / parseTime / 脱敏）
+├── sources/http/        HTTP 连接器（Bearer / 限流 / 重试 / 分页 / JSON 取值）
+└── api/                 可选 HTTP 管理接口（查看与在线改配置、临时查询）
+```
+
+依赖方向是单向的：`sources/* → core ← datastore`，引擎不认识具体连接器，
+新增数据源不用改引擎；`core` 只依赖标准库。
+
 
 ## 安装
 
@@ -131,6 +145,89 @@ ds.StrictParams()
 | 重试 | `ds.MaxRetries(2)` + `ds.RetryBase(300ms)`，429/5xx/网络错误指数退避 |
 | 字段路径 | `ds.Col("uid", ds.String).At("user.id")` |
 
+## 配置即数据（JSON Spec）
+
+上面所有配置都能表达成 JSON，从 HTTP 请求体 / 数据库 / 配置中心加载，不需要重新编译：
+
+```go
+const cfg = `{
+  "sources": [
+    {"name": "crm", "type": "mysql",
+     "dsn": "user:pass@tcp(10.0.0.5:3306)/erp?charset=utf8mb4", "pool": 20}
+  ],
+  "datasets": [{
+    "name": "crm.orders", "source": "crm",
+    "sql": "SELECT id, amount, status FROM orders WHERE 1=1 {{if .status}} AND status = :status {{end}}",
+    "sort_whitelist": {"newest": "id DESC"},
+    "columns": [{"name": "id", "kind": "int64"}, {"name": "amount", "kind": "decimal"}, {"name": "status", "kind": "string"}],
+    "params": [{"name": "status", "kind": "string", "enum": ["paid", "pending"]}],
+    "max_rows": 5000, "timeout": "10s"
+  }]
+}`
+
+spec, err := ds.ParseSpec([]byte(cfg))     // 严格解析：未知字段、类型错误都会报 ErrConfig
+rev, err := eng.ApplySpec(spec, ds.ApplyMerge) // 或 ds.ApplyReplace
+```
+
+- `ApplyMerge` 只增改 Spec 里列出的项；`ApplyReplace` 以 Spec 为准，未列出的一律删除
+- 任何一项失败**整体回滚**，返回仍在生效的 `rev`
+- 查看当前配置（默认脱敏）：
+
+```go
+sp := eng.Export()                       // Spec，密码/token 已替换成 "***"
+b, _ := eng.SpecJSON()                   // 直接给 GET /config 用
+raw := eng.Export(ds.WithSecrets())      // 明文（仅当配置来自 ApplySpec；勿外泄）
+```
+
+> `Export()` 的结果可以直接再 `ParseSpec` 回来，但带 `secrets_masked: true`，
+> 回写前需要补上真实密钥（`api` 包会主动拒绝这种回写，避免把密码写成 `***`）。
+
+## HTTP 管理接口（可选）
+
+```go
+mux := http.NewServeMux()
+mux.Handle("/ds/", http.StripPrefix("/ds", api.New(eng,
+    api.WithToken(os.Getenv("DS_TOKEN")),  // Bearer 鉴权
+    api.WithMaxRows(1000),                 // 查询返回上限
+    // api.ReadOnly(),                     // 只读：拒绝所有写请求
+    // api.WithoutQuery(),                 // 关掉查询端点
+)))
+```
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/healthz` | 存活 + 当前 rev |
+| GET | `/config` | 当前配置（`spec` + `snapshot` + `rev`），`?secrets=1` 取明文 |
+| PUT | `/config?mode=merge\|replace` | 整份应用配置 |
+| GET | `/sources`、`/sources/{name}` | 查看数据源 |
+| PUT | `/sources` | 新增/替换一个数据源 |
+| DELETE | `/sources/{name}` | 删除（仍被 DataSet 引用 → 400） |
+| GET | `/datasets`、`/datasets/{name}` | 查看查询对象（含自动发现的参数） |
+| PUT | `/datasets` | 新增/替换一个查询对象 |
+| DELETE | `/datasets/{name}` | 删除 |
+| POST | `/datasets/{name}/query` | 执行查询：body `{"params":{...},"limit":100}` |
+
+查询返回 `{"columns":[...],"rows":[{...}],"count":n,"truncated":false}`。
+错误统一为 `{"error":"...","kind":"bad_request"}`，状态码按错误分类映射
+（400 参数/配置、404 不存在、429 限流、502 源不可用、504 超时）。
+
+## 新增一种数据源
+
+在 `sources/<name>/` 下实现 `core.Driver` 即可，不用碰引擎：
+
+```go
+type Driver interface {
+    Type() string
+    Close() error
+    Describe() string                                     // 脱敏描述，用于 Snapshot
+    Query(ctx context.Context, d *core.DataSet, p core.Params) (core.Cursor, error)
+}
+```
+
+`Query` 拿到的 `*core.DataSet` 已经编译好：SQL 用 `d.BuildSQL(p)` 拿到语句与参数，
+HTTP 用 `d.Prepare` / `core.RenderQueryTpl` / `d.Pager`。
+再在 `datastore` 包加一个构造函数转发，`WithSource("x", mypkg.New(...))` 就能用。
+
 ## 运行时重配置（热替换）
 
 配置是代码，所以"热加载"= 程序里调 `Apply`：
@@ -185,7 +282,7 @@ ds.WithHooks(ds.Hooks{
 
 ## 一期不做的
 
-跨源 JOIN / 聚合、写入与事务、缓存层、鉴权、配置文件与 UI、SQL AST 自动删谓词（可选条件必须用 `{{if}}` 包裹）、PostgreSQL/Redis/Kafka（Source 接口已留好）。
+跨源 JOIN / 聚合、写入与事务、缓存层、配置持久化与 UI、SQL AST 自动删谓词（可选条件必须用 `{{if}}` 包裹）、PostgreSQL/Redis/Kafka（`core.Driver` 接口已留好）。
 
 ## 开发
 
