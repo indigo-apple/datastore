@@ -155,6 +155,15 @@ func isIdentPart(b byte) bool {
 //   - 空列表     → NULL（IN (NULL)，不报错，返回空结果）
 //   - 缺失 / nil → ErrParamMissing，并提示用 {{if .name}} 包裹
 func BindSQL(segs []Seg, p Params, dataset string) (string, []any, error) {
+	return BindSQLStyle(segs, p, dataset, QuestionStyle)
+}
+
+// BindSQLStyle 同 BindSQL，但按方言决定占位符写法。
+//
+// PostgreSQL 的 $1/$2 是**编号**而不是位置占位：同一个参数值在 SQL 里出现两次
+// 就要占两个编号，不能复用同一个 $1（复用会导致参数错位）。所以这里按出现
+// 顺序逐个编号，args 的顺序与编号严格一一对应。
+func BindSQLStyle(segs []Seg, p Params, dataset string, style PlaceholderStyle) (string, []any, error) {
 	var sb strings.Builder
 	args := make([]any, 0, 8)
 	for _, s := range segs {
@@ -172,11 +181,16 @@ func BindSQL(segs []Seg, p Params, dataset string) (string, []any, error) {
 				sb.WriteString("NULL")
 				continue
 			}
-			sb.WriteString(strings.TrimSuffix(strings.Repeat("?,", len(vals)), ","))
-			args = append(args, vals...)
+			for i, item := range vals {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(style.placeholder(len(args) + 1))
+				args = append(args, item)
+			}
 			continue
 		}
-		sb.WriteString("?")
+		sb.WriteString(style.placeholder(len(args) + 1))
 		args = append(args, v)
 	}
 	return sb.String(), args, nil

@@ -22,8 +22,11 @@ import ds "github.com/indigo-apple/datastore"
 
 ```
 datastore/               引擎（New / Apply / Query / Snapshot）+ 配置 API（Spec）
-├── core/                基础层：Params/Kind/Column、错误、游标、解码、SQL 模板、Pager、DataSet 定义
-├── sources/mysql/       MySQL 连接器（连接池 / parseTime / 脱敏）
+├── core/                基础层：Params/Kind/Column、错误、游标、解码、SQL 模板、方言、DataSet 定义
+├── sources/sqlsrc/      SQL 源公共实现（惰性建池 / Ping / 版本号 / 游标 / Close）
+├── sources/mysql/       MySQL 连接串语法 + parseTime + 脱敏
+├── sources/postgres/    PostgreSQL 连接串语法（URL / keyword，sslmode）
+├── sources/clickhouse/  ClickHouse 连接串语法（native / http，超时兜底）
 ├── sources/http/        HTTP 连接器（Bearer / 限流 / 重试 / 分页 / JSON 取值）
 ├── store/mysqlstore/    可选：把配置持久化到 MySQL（版本化 DDL + 启动校验）
 └── api/                 可选 HTTP 管理接口（查看与在线改配置、临时查询、测试连接/试跑）
@@ -99,6 +102,57 @@ for cur.Next() {
 }
 if err := cur.Err(); err != nil { return err }
 ```
+
+## SQL 数据源：MySQL / PostgreSQL / ClickHouse
+
+三种都基于 `database/sql`，共用连接池 / 惰性连接 / 游标 / 脱敏导出，只有连接串语法与
+占位符方言不同：
+
+```go
+eng, _ := ds.New(
+    ds.WithSource("mes",  ds.MySQL("mes:pw@tcp(10.0.0.5:3306)/mes_platform?charset=utf8mb4",
+        ds.Pool(20))),
+    ds.WithSource("erp",  ds.Postgres("postgres://app:pw@10.0.0.6:5432/erp?sslmode=disable")),
+    ds.WithSource("olap", ds.ClickHouse("clickhouse://default:pw@10.0.0.7:9000/analytics")),
+)
+
+// 结构化构造：不必手拼连接串（特殊字符由 url 编码处理）
+erp, _ := ds.PostgresWithConn(ds.PostgresConn{
+    Host: "10.0.0.6", User: "app", Password: "p@ss:word",
+    Database: "erp", SSLMode: "require",
+}, ds.Pool(10))
+```
+
+| 类型 | 驱动 | DSN 形式 | 默认端口 | 专属字段 |
+|---|---|---|---|---|
+| `mysql` | go-sql-driver | `user:pass@tcp(host:3306)/db?charset=utf8mb4` | 3306 | `params.charset` |
+| `postgres` | pgx v5 | `postgres://user:pass@host:5432/db?sslmode=disable` | 5432 | `ssl_mode`（留空 = prefer） |
+| `clickhouse` | clickhouse-go v2 | `clickhouse://user:pass@host:9000/db` 或 `http://host:8123/db` | 9000 / 8123 | `protocol`（native\|http） |
+
+### 占位符方言（接入 PG 最常踩的坑）
+
+**SQL 里一律写 `:name`**，引擎按数据源的方言渲染：
+
+| 方言 | 你写的 | 实际发给数据库 |
+|---|---|---|
+| MySQL / ClickHouse | `AND status = :status` | `AND status = ?` |
+| PostgreSQL | `AND status = :status` | `AND status = $1` |
+
+`$N` 是**编号**不是位置占位：同一参数出现两次要占两个编号（不能复用 `$1`），
+`IN (:ids)` 会逐元素编号成 `$1,$2,$3`。这些都已在 `core.BindSQLStyle` 里处理，
+上层不用关心。
+
+### 值类型差异（已在 core.Convert 统一）
+
+| 场景 | MySQL | PostgreSQL | ClickHouse |
+|---|---|---|---|
+| numeric / decimal | `[]byte` | `pgtype.Numeric` | `shopspring/decimal` |
+| 无符号整型 | — | — | `uint64` / `uint8` |
+| bool | int / `[]byte` | `bool` | `uint8`（0/1） |
+| Nullable | `nil` | `*T` 指针 | `*T` 指针 |
+
+`Convert` 会先让 `driver.Valuer` 自报标准值、再拆指针、最后用 reflect 兜底整型宽度，
+所以 `decimal` 列能稳定拿到字符串（精度不丢）、`time` 列能拿到 `time.Time`。
 
 ## 参数模型
 
@@ -241,6 +295,25 @@ type Driver interface {
 `Query` 拿到的 `*core.DataSet` 已经编译好：SQL 用 `d.BuildSQL(p)` 拿到语句与参数，
 HTTP 用 `d.Prepare` / `core.RenderQueryTpl` / `d.Pager`。
 再在 `datastore` 包加一个构造函数转发，`WithSource("x", mypkg.New(...))` 就能用。
+
+**又一个 SQL 方言**（如 Doris / SQLite / StarRocks）不用重写一遍建池和游标：
+`sources/sqlsrc` 已经实现好 `core.Driver`，你只需要提供连接串语法与方言：
+
+```go
+cfg := sqlsrc.Config{
+    Type:       "doris",
+    DriverName: "mysql",          // 复用 MySQL 协议
+    DSN:        dsn,
+    Style:      core.QuestionStyle, // PG 系用 core.DollarStyle
+    Describe:   "doris://host:9030/db",
+    Masked:     maskedSpec,         // 脱敏配置（GET /sources 用）
+    Full:       fullSpec,           // 明文配置（持久化用）
+}
+src := sqlsrc.New(cfg, sqlsrc.Pool(20))
+```
+
+`Masked` / `Full` 里的 `Pool` / `ConnMaxLife` / `CheckConn` 由 `sqlsrc.New` 按选项自动补齐，
+不用手填。
 
 ## 运行时重配置（热替换）
 
@@ -418,5 +491,24 @@ DS_TEST_MYSQL_DSN='datastore:pw@tcp(127.0.0.1:3308)/datastore_test?charset=utf8m
 
 ```bash
 export PATH=~/sdk/go1.25.3/bin:$PATH   # 或任意 go >= 1.25
-go test -race ./...
+go test -race ./...                    # 单元测试，不需要任何数据库
 ```
+
+### 集成测试（真库）
+
+`integration_test.go` 跑在真实的 PostgreSQL / ClickHouse 上，没配环境变量就自动 Skip：
+
+```bash
+# 起两个沙箱（端口避开本机已在跑的服务）
+docker run -d --name ds-postgres -p 55432:5432 \
+  -e POSTGRES_PASSWORD=dstest -e POSTGRES_DB=dsdemo postgres:16
+docker run -d --name ds-clickhouse --network host \
+  -e CLICKHOUSE_DB=dsdemo clickhouse/clickhouse-server:24.8
+
+DS_TEST_PG_DSN='postgres://postgres:dstest@127.0.0.1:55432/dsdemo?sslmode=disable' \
+DS_TEST_CH_DSN='clickhouse://default:@127.0.0.1:9000/dsdemo' \
+go test -run Integration -v .
+```
+
+覆盖：JOIN + `nest` 折叠、`IN` 列表编号、decimal 精度、timestamptz/Date、Bool、
+`{{if}}` 裁剪后无残留占位符。

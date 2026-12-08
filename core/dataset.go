@@ -213,8 +213,14 @@ func validateValue(dataset, name string, v any, decl *ParamDecl) error {
 
 // ============================ SQL 构建 ============================
 
-// BuildSQL 渲染模板 → 扫描占位符 → 绑定参数。
+// BuildSQL 渲染模板 → 扫描占位符 → 绑定参数（? 风格，MySQL / ClickHouse）。
 func (d *DataSet) BuildSQL(p Params) (query string, args []any, effective []string, err error) {
+	return d.BuildSQLStyle(p, QuestionStyle)
+}
+
+// BuildSQLStyle 同 BuildSQL，但按数据源方言决定占位符写法（PostgreSQL 用 $N）。
+// 由 sources/* 的驱动按自己的方言调用，业务侧通常不用关心。
+func (d *DataSet) BuildSQLStyle(p Params, style PlaceholderStyle) (query string, args []any, effective []string, err error) {
 	eff, effective, err := d.Prepare(p)
 	if err != nil {
 		return "", nil, nil, err
@@ -244,7 +250,7 @@ func (d *DataSet) BuildSQL(p Params) (query string, args []any, effective []stri
 		}
 	}
 
-	query, args, err = BindSQL(segs, eff, d.Name)
+	query, args, err = BindSQLStyle(segs, eff, d.Name, style)
 	if err != nil {
 		return "", nil, nil, err
 	}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -23,7 +24,27 @@ var timeLayouts = []string{
 }
 
 // convert 把底层驱动 / JSON 解出的原始值转换成 Column.Kind 指定的类型。
+//
+// 三种驱动给的东西并不一致：MySQL 的 numeric/decimal 是 []byte，
+// PostgreSQL（pgx）给 pgtype.Numeric 这类自定义结构，ClickHouse 的
+// Nullable(T) 可能是 *T、Decimal 是 shopspring/decimal。这里统一在入口
+// 做两件事：先让 driver.Valuer 自报标准值，再拆掉多余的指针，
+// 后面的 toXxx 就只需要处理标准类型。
 func Convert(v any, k Kind) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if dv, ok := v.(driver.Valuer); ok {
+		if std, err := dv.Value(); err == nil {
+			v = std
+		}
+	}
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Ptr {
+		if rv.IsNil() {
+			return nil, nil
+		}
+		v = rv.Elem().Interface()
+	}
 	if v == nil {
 		return nil, nil
 	}
@@ -104,6 +125,17 @@ func toInt64(v any) (any, error) {
 	case []byte:
 		return strconv.ParseInt(strings.TrimSpace(string(x)), 10, 64)
 	default:
+		// 兜底：PG 的 int2/int4、ClickHouse 的 UInt8/UInt16/UInt32 等宽度的整型
+		// 都走这里，免得每加一种驱动就补一串 case。
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return rv.Int(), nil
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			return int64(rv.Uint()), nil
+		case reflect.Float32, reflect.Float64:
+			return int64(rv.Float()), nil
+		}
 		return nil, fmt.Errorf("无法转换为 int64: %T(%v)", v, v)
 	}
 }
@@ -125,6 +157,15 @@ func toFloat64(v any) (any, error) {
 	case []byte:
 		return strconv.ParseFloat(strings.TrimSpace(string(x)), 64)
 	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return float64(rv.Int()), nil
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			return float64(rv.Uint()), nil
+		case reflect.Float32, reflect.Float64:
+			return rv.Float(), nil
+		}
 		return nil, fmt.Errorf("无法转换为 float64: %T(%v)", v, v)
 	}
 }
@@ -142,6 +183,14 @@ func toBool(v any) (any, error) {
 	case []byte:
 		return strconv.ParseBool(strings.TrimSpace(string(x)))
 	default:
+		// ClickHouse 的 Bool 实际是 UInt8，驱动给回来是 uint8（0/1）。
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return rv.Int() != 0, nil
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			return rv.Uint() != 0, nil
+		}
 		return nil, fmt.Errorf("无法转换为 bool: %T(%v)", v, v)
 	}
 }

@@ -2,48 +2,53 @@
 //
 //	src := mysql.New("user:pass@tcp(10.0.0.5:3306)/erp?charset=utf8mb4", mysql.Pool(20))
 //	eng, _ := datastore.New(datastore.WithSource("crm", src), ...)
+//
+// 连接池 / 惰性连接 / Ping / 游标这些通用部分在 sources/sqlsrc，本包只负责
+// MySQL 的连接串语法与导出配置。
 package mysql
 
 import (
-	"context"
-	"database/sql"
 	"fmt"
 	"time"
 
 	mysqldrv "github.com/go-sql-driver/mysql"
 
 	"github.com/indigo-apple/datastore/core"
+	"github.com/indigo-apple/datastore/sources/sqlsrc"
 )
 
 // Option 是 MySQL Source 的构造选项。
-type Option func(*Source)
+type Option = sqlsrc.Option
+
+// Pool 设置连接池上限（同时设置空闲连接数 = n/2，最少 2）。
+var Pool = sqlsrc.Pool
+
+// ConnMaxLife 设置连接最长存活时间。
+var ConnMaxLife = sqlsrc.ConnMaxLife
+
+// CheckConn 让引擎注册时就 Ping 一次（默认惰性，不连接）。
+var CheckConn = sqlsrc.CheckConn
+
+// SQLOpener 注入自定义 *sql.DB 构造（测试用，例如 sqlmock）。
+var SQLOpener = sqlsrc.SQLOpener
 
 // Source 是 MySQL 连接器。惰性连接：首次 Query 时才建连接池。
 type Source struct {
-	dsn     string
-	conn    Conn // dsn 解析出来的结构化参数（导出配置 / UI 回填用）
-	db      *sql.DB
-	opener  func(driver, dsn string) (*sql.DB, error)
-	pool    int
-	idle    int
-	life    time.Duration
-	check   bool
-	closers []func() error
+	*sqlsrc.Source
+	conn Conn // dsn 解析出来的结构化参数（导出配置 / UI 回填用）
+	dsn  string
 }
 
 // New 构造一个 MySQL 数据源（惰性连接：首次 Query 时才建连接）。
 // dsn 形式：user:pass@tcp(host:3306)/db?charset=utf8mb4
 func New(dsn string, opts ...Option) *Source {
 	norm := ensureParseTime(dsn)
-	s := &Source{dsn: norm, idle: 2}
-	if c, err := SplitDSN(norm); err == nil {
-		s.conn = c
+	c := Conn{}
+	if parsed, err := SplitDSN(norm); err == nil {
+		c = parsed
 	}
-	for _, o := range opts {
-		if o != nil {
-			o(s)
-		}
-	}
+	s := &Source{conn: c, dsn: norm}
+	s.Source = sqlsrc.New(buildConfig(norm, c), opts...)
 	return s
 }
 
@@ -59,166 +64,52 @@ func NewWithConn(c Conn, opts ...Option) (*Source, error) {
 // Conn 返回结构化连接参数（密码为明文副本，勿写日志）。
 func (s *Source) Conn() Conn { return s.conn }
 
-// Pool 设置连接池上限（同时设置空闲连接数 = n/2，最少 2）。
-func Pool(n int) Option {
-	return func(s *Source) {
-		if n > 0 {
-			s.pool = n
-			s.idle = n / 2
-			if s.idle < 2 {
-				s.idle = 2
-			}
+// buildConfig 把 DSN 与结构化参数装配成 sqlsrc 的静态配置。
+func buildConfig(dsn string, c Conn) sqlsrc.Config {
+	addr := fmt.Sprintf("%s:%d", c.Host, c.Port)
+	return sqlsrc.Config{
+		Type:       "mysql",
+		DriverName: "mysql",
+		DSN:        dsn,
+		Style:      core.QuestionStyle,
+		Describe:   fmt.Sprintf("mysql://%s/%s", addr, c.Database),
+		Masked:     specOf(c, maskDSN(dsn), true),
+		Full:       specOf(c, "", false),
+	}
+}
+
+// specOf 生成导出用的 SourceSpec。
+// masked 时密码写 ***，dsn 写脱敏串；full 时 dsn 留空（结构化字段已含明文密码，
+// 避免一份配置里出现两套连接串）。
+func specOf(c Conn, maskedDSN string, masked bool) core.SourceSpec {
+	out := core.SourceSpec{
+		Type:          "mysql",
+		DSN:           maskedDSN,
+		Host:          c.Host,
+		Port:          c.Port,
+		User:          c.User,
+		Database:      c.Database,
+		Params:        c.Params,
+		SecretsMasked: masked,
+	}
+	if masked {
+		if c.Password != "" {
+			out.Password = "***"
 		}
+	} else {
+		out.Password = c.Password
 	}
-}
-
-// ConnMaxLife 设置连接最长存活时间。
-func ConnMaxLife(d time.Duration) Option {
-	return func(s *Source) {
-		if d > 0 {
-			s.life = d
-		}
-	}
-}
-
-// CheckConn 让引擎注册时就 Ping 一次（默认惰性，不连接）。
-func CheckConn(b bool) Option {
-	return func(s *Source) { s.check = b }
-}
-
-// SQLOpener 注入自定义 *sql.DB 构造（测试用，例如 sqlmock）。
-func SQLOpener(f func(driver, dsn string) (*sql.DB, error)) Option {
-	return func(s *Source) { s.opener = f }
-}
-
-// Type 返回类型标识。
-func (s *Source) Type() string { return "mysql" }
-
-// Describe 返回脱敏后的连接描述（不含账号密码）。
-func (s *Source) Describe() string {
-	cfg, err := mysqldrv.ParseDSN(s.dsn)
-	if err != nil {
-		return "mysql://<invalid-dsn>"
-	}
-	return fmt.Sprintf("mysql://%s/%s", cfg.Addr, cfg.DBName)
+	return out
 }
 
 // SpecMasked 导出脱敏后的配置。
 //
 // 同时给出结构化字段（host/port/user/password/database/params）与脱敏 DSN：
 // 前者方便 UI 直接回填表单，后者方便人肉读懂原始连接串。
-func (s *Source) SpecMasked() core.SourceSpec {
-	out := core.SourceSpec{
-		Type:      "mysql",
-		DSN:       maskDSN(s.dsn),
-		Host:      s.conn.Host,
-		Port:      s.conn.Port,
-		User:      s.conn.User,
-		Database:  s.conn.Database,
-		Params:    s.conn.Params,
-		Pool:      s.pool,
-		CheckConn: s.check,
-	}
-	if s.conn.Password != "" {
-		out.Password = "***"
-	}
-	if s.life > 0 {
-		out.ConnMaxLife = s.life.String()
-	}
-	return out
-}
+func (s *Source) SpecMasked() core.SourceSpec { return s.Source.SpecMasked() }
 
 // SpecFull 导出**含明文密码**的配置（持久化 / 整份迁移用，勿写日志）。
-func (s *Source) SpecFull() core.SourceSpec {
-	out := s.SpecMasked()
-	out.DSN = "" // 以结构化字段为准，避免一份配置里出现两套连接串
-	out.Password = s.conn.Password
-	out.SecretsMasked = false
-	return out
-}
-
-// Ping 建立连接并做一次握手（「测试连接」按钮用）。
-func (s *Source) Ping(ctx context.Context) error {
-	if err := s.ensureOpen(); err != nil {
-		return err
-	}
-	if err := s.db.PingContext(ctx); err != nil {
-		return core.ErrfWrap(core.ErrSourceUnavailable, "open", "", "mysql", "连接失败: %v", err)
-	}
-	return nil
-}
-
-// ServerVersion 返回 MySQL 版本号（测试连接时的附加信息）。
-func (s *Source) ServerVersion(ctx context.Context) (string, error) {
-	if err := s.ensureOpen(); err != nil {
-		return "", err
-	}
-	var v string
-	if err := s.db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&v); err != nil {
-		return "", core.ClassifyErr(fmt.Errorf("读取版本失败: %w", err), "query", "", "mysql")
-	}
-	return v, nil
-}
-
-// Query 执行 SQL 类 DataSet 查询。
-func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (core.Cursor, error) {
-	q, args, _, err := d.BuildSQL(p)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.ensureOpen(); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, core.ClassifyErr(fmt.Errorf("sql 执行失败: %w", err), "query", d.Name, "mysql")
-	}
-	return core.NewSQLCursor(d.Cols, rows), nil
-}
-
-// Close 关闭连接池。
-func (s *Source) Close() error {
-	if s.db == nil {
-		return nil
-	}
-	err := s.db.Close()
-	s.db = nil
-	return err
-}
-
-func (s *Source) ensureOpen() error {
-	if s.db != nil {
-		return nil
-	}
-	var (
-		db  *sql.DB
-		err error
-	)
-	if s.opener != nil {
-		db, err = s.opener("mysql", s.dsn)
-	} else {
-		db, err = sql.Open("mysql", s.dsn)
-	}
-	if err != nil {
-		return core.ErrfWrap(core.ErrSourceUnavailable, "open", "", "mysql", "%v", err)
-	}
-	if s.pool > 0 {
-		db.SetMaxOpenConns(s.pool)
-		db.SetMaxIdleConns(s.idle)
-	}
-	if s.life > 0 {
-		db.SetConnMaxLifetime(s.life)
-	}
-	s.db = db
-	if s.check {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := db.PingContext(ctx); err != nil {
-			return core.ErrfWrap(core.ErrSourceUnavailable, "open", "", "mysql", "ping 失败: %v", err)
-		}
-	}
-	return nil
-}
+func (s *Source) SpecFull() core.SourceSpec { return s.Source.SpecFull() }
 
 // maskDSN 把 DSN 中的密码替换成 ***。
 func maskDSN(dsn string) string {

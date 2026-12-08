@@ -19,26 +19,39 @@ type Spec struct {
 
 // SourceSpec 描述一个数据源。
 //
-// MySQL 有两种等价写法：
+// 三种 SQL 数据源共享同一套结构化字段（host/port/user/password/database/params），
+// 差异只在少量类型专属字段上：
 //
 //	{"name":"mes","type":"mysql","host":"127.0.0.1","port":3308,
 //	 "user":"mes","password":"***","database":"mes_platform"}
-//	{"name":"mes","type":"mysql","dsn":"mes:pw@tcp(127.0.0.1:3308)/mes_platform"}
+//	{"name":"erp","type":"postgres","host":"10.0.0.9","port":5432,
+//	 "user":"app","password":"***","database":"erp","ssl_mode":"disable"}
+//	{"name":"olap","type":"clickhouse","host":"10.0.0.9","port":9000,
+//	 "user":"default","password":"***","database":"analytics"}
 //
-// 推荐结构化写法（UI 表单、可分别校验/测试）；dsn 保留兼容，两者都给时 dsn 优先。
+// 也可以用完整 DSN 代替结构化字段（两者都给时 dsn 优先）：
+//
+//	{"name":"erp","type":"postgres","dsn":"postgres://app:pw@10.0.0.9:5432/erp?sslmode=disable"}
+//
+// 推荐结构化写法：UI 表单能分别校验/测试。
 type SourceSpec struct {
 	Name string `json:"name"`
-	Type string `json:"type"` // mysql | http
+	Type string `json:"type"` // mysql | postgres | clickhouse | http
 
-	// mysql 结构化连接参数（推荐）
+	// SQL 数据源结构化连接参数（推荐）
 	Host     string            `json:"host,omitempty"`
-	Port     int               `json:"port,omitempty"` // 0 = 3306
+	Port     int               `json:"port,omitempty"` // 0 = 各类型默认端口（3306 / 5432 / 9000·8123）
 	User     string            `json:"user,omitempty"`
 	Password string            `json:"password,omitempty"`
 	Database string            `json:"database,omitempty"`
-	Params   map[string]string `json:"params,omitempty"` // 附加 DSN 参数：charset / timeout / tls ...
+	Params   map[string]string `json:"params,omitempty"` // 附加连接参数：charset / timeout / tls ...
 
-	// mysql 完整 DSN（兼容写法，优先于上面的结构化字段）
+	// postgres：sslmode，留空 = prefer（先试 TLS，不行退回明文）
+	SSLMode string `json:"ssl_mode,omitempty"`
+	// clickhouse：native（默认，9000）| http（8123）
+	Protocol string `json:"protocol,omitempty"`
+
+	// SQL 数据源完整 DSN（兼容写法，优先于上面的结构化字段）
 	DSN         string `json:"dsn,omitempty"` // user:pass@tcp(host:3306)/db?charset=utf8mb4
 	Pool        int    `json:"pool,omitempty"`
 	ConnMaxLife string `json:"conn_max_life,omitempty"` // 如 "30m"
@@ -155,7 +168,7 @@ func ValidateSpec(s Spec) error {
 func (s SourceSpec) Validate() error {
 	switch strings.ToLower(strings.TrimSpace(s.Type)) {
 	case "":
-		return ErrfWrap(ErrConfig, "spec", "", s.Name, "source 缺少 type（mysql|http）")
+		return ErrfWrap(ErrConfig, "spec", "", s.Name, "source 缺少 type（mysql|postgres|clickhouse|http）")
 	case "mysql":
 		if strings.TrimSpace(s.DSN) == "" {
 			// 结构化写法：host + database 必填（user/password 视实例而定）
@@ -169,6 +182,53 @@ func (s SourceSpec) Validate() error {
 		}
 		if s.Pool < 0 {
 			return ErrfWrap(ErrConfig, "spec", "", s.Name, "pool 不能为负")
+		}
+		if _, err := OptDuration(s.ConnMaxLife, "conn_max_life"); err != nil {
+			return err
+		}
+	case "postgres", "postgresql", "pg":
+		if strings.TrimSpace(s.DSN) == "" {
+			if strings.TrimSpace(s.Host) == "" || strings.TrimSpace(s.Database) == "" {
+				return ErrfWrap(ErrConfig, "spec", "", s.Name,
+					"postgres source 需要 dsn，或至少同时提供 host 与 database")
+			}
+		}
+		if s.Port < 0 || s.Port > 65535 {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "port 必须在 0-65535 之间（0 表示默认 5432）")
+		}
+		if s.Pool < 0 {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "pool 不能为负")
+		}
+		if mode := strings.ToLower(strings.TrimSpace(s.SSLMode)); mode != "" {
+			switch mode {
+			case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+			default:
+				return ErrfWrap(ErrConfig, "spec", "", s.Name,
+					"ssl_mode 非法: %q（可选 disable|allow|prefer|require|verify-ca|verify-full）", s.SSLMode)
+			}
+		}
+		if _, err := OptDuration(s.ConnMaxLife, "conn_max_life"); err != nil {
+			return err
+		}
+	case "clickhouse", "ch":
+		if strings.TrimSpace(s.DSN) == "" {
+			if strings.TrimSpace(s.Host) == "" || strings.TrimSpace(s.Database) == "" {
+				return ErrfWrap(ErrConfig, "spec", "", s.Name,
+					"clickhouse source 需要 dsn，或至少同时提供 host 与 database")
+			}
+		}
+		if s.Port < 0 || s.Port > 65535 {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "port 必须在 0-65535 之间（0 表示默认 9000 / http 8123）")
+		}
+		if s.Pool < 0 {
+			return ErrfWrap(ErrConfig, "spec", "", s.Name, "pool 不能为负")
+		}
+		if p := strings.ToLower(strings.TrimSpace(s.Protocol)); p != "" {
+			switch p {
+			case "native", "tcp", "http", "https":
+			default:
+				return ErrfWrap(ErrConfig, "spec", "", s.Name, "protocol 非法: %q（可选 native|http）", s.Protocol)
+			}
 		}
 		if _, err := OptDuration(s.ConnMaxLife, "conn_max_life"); err != nil {
 			return err
@@ -187,7 +247,7 @@ func (s SourceSpec) Validate() error {
 			return err
 		}
 	default:
-		return ErrfWrap(ErrConfig, "spec", "", s.Name, "不支持的 source type %q（mysql|http）", s.Type)
+		return ErrfWrap(ErrConfig, "spec", "", s.Name, "不支持的 source type %q（mysql|postgres|clickhouse|http）", s.Type)
 	}
 	return nil
 }

@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/indigo-apple/datastore/core"
+	chsrc "github.com/indigo-apple/datastore/sources/clickhouse"
 	mysqlds "github.com/indigo-apple/datastore/sources/mysql"
+	pgsrc "github.com/indigo-apple/datastore/sources/postgres"
 )
 
 // ApplyMode 决定 ApplySpec 是「增改」还是「整份替换」。
@@ -62,32 +64,11 @@ func sourceFromSpec(s SourceSpec) (Source, error) {
 	}
 	switch strings.ToLower(strings.TrimSpace(s.Type)) {
 	case "mysql":
-		var opts []MySQLOption
-		if s.Pool > 0 {
-			opts = append(opts, Pool(s.Pool))
-		}
-		if d, _ := core.OptDuration(s.ConnMaxLife, "conn_max_life"); d > 0 {
-			opts = append(opts, ConnMaxLife(d))
-		}
-		if s.CheckConn {
-			opts = append(opts, CheckConn(true))
-		}
-		dsn := strings.TrimSpace(s.DSN)
-		if dsn == "" { // 结构化写法：拼出等价的 DSN
-			built, err := mysqlds.BuildDSN(mysqlds.Conn{
-				Host:     s.Host,
-				Port:     s.Port,
-				User:     s.User,
-				Password: s.Password,
-				Database: s.Database,
-				Params:   s.Params,
-			})
-			if err != nil {
-				return nil, core.ErrfWrap(ErrConfig, "spec", "", s.Name, "%v", err)
-			}
-			dsn = built
-		}
-		return MySQL(dsn, opts...), nil
+		return MySQL(sourceDSN(s), sqlOptions(s)...), nil
+	case "postgres", "postgresql", "pg":
+		return Postgres(sourceDSN(s), sqlOptions(s)...), nil
+	case "clickhouse", "ch":
+		return ClickHouse(sourceDSN(s), sqlOptions(s)...), nil
 	default: // http
 		var opts []HTTPOption
 		if s.Bearer != "" {
@@ -114,6 +95,64 @@ func sourceFromSpec(s SourceSpec) (Source, error) {
 		// base_url 非法时由 Query 返回 ErrConfig
 		return HTTP(s.BaseURL, opts...), nil
 	}
+}
+
+// sqlOptions 把三类 SQL 数据源共享的选项（连接池 / 生命周期 / 启动探测）展开。
+func sqlOptions(s SourceSpec) []SQLOption {
+	var opts []SQLOption
+	if s.Pool > 0 {
+		opts = append(opts, Pool(s.Pool))
+	}
+	if d, _ := core.OptDuration(s.ConnMaxLife, "conn_max_life"); d > 0 {
+		opts = append(opts, ConnMaxLife(d))
+	}
+	if s.CheckConn {
+		opts = append(opts, CheckConn(true))
+	}
+	return opts
+}
+
+// sourceDSN 返回最终连接串：显式 DSN 优先，否则按结构化字段拼。
+// 拼不出来（缺 host/database）时返回空串，由对应构造函数带着 ErrConfig 报错。
+func sourceDSN(s SourceSpec) string {
+	if dsn := strings.TrimSpace(s.DSN); dsn != "" {
+		return dsn
+	}
+	switch strings.ToLower(strings.TrimSpace(s.Type)) {
+	case "mysql":
+		dsn, _ := mysqlds.BuildDSN(mysqlds.Conn{
+			Host:     s.Host,
+			Port:     s.Port,
+			User:     s.User,
+			Password: s.Password,
+			Database: s.Database,
+			Params:   s.Params,
+		})
+		return dsn
+	case "postgres", "postgresql", "pg":
+		dsn, _ := pgsrc.BuildDSN(pgsrc.Conn{
+			Host:     s.Host,
+			Port:     s.Port,
+			User:     s.User,
+			Password: s.Password,
+			Database: s.Database,
+			SSLMode:  s.SSLMode,
+			Params:   s.Params,
+		})
+		return dsn
+	case "clickhouse", "ch":
+		dsn, _ := chsrc.BuildDSN(chsrc.Conn{
+			Host:     s.Host,
+			Port:     s.Port,
+			User:     s.User,
+			Password: s.Password,
+			Database: s.Database,
+			Protocol: s.Protocol,
+			Params:   s.Params,
+		})
+		return dsn
+	}
+	return ""
 }
 
 // options 把 DataSetSpec 展开成等价的 DataSetOption 列表。

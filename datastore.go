@@ -29,8 +29,11 @@ package datastore
 
 import (
 	"github.com/indigo-apple/datastore/core"
+	chsrc "github.com/indigo-apple/datastore/sources/clickhouse"
 	httpsrc "github.com/indigo-apple/datastore/sources/http"
 	mysqlds "github.com/indigo-apple/datastore/sources/mysql"
+	pgsrc "github.com/indigo-apple/datastore/sources/postgres"
+	"github.com/indigo-apple/datastore/sources/sqlsrc"
 )
 
 // ============================ 类型别名 ============================
@@ -122,21 +125,54 @@ type (
 	NestArray = core.NestArray
 )
 
-// ============================ MySQL 连接器 ============================
+// ============================ SQL 连接器（MySQL / PostgreSQL / ClickHouse） ============================
+//
+// 三者共享同一套选项（连接池 / 生命周期 / 启动探测），只是构造时的 DSN 语法不同。
 
-// MySQLOption 是 MySQL Source 的构造选项。
+// SQLOption 是 SQL 类数据源的通用构造选项（三种类型通用）。
+type SQLOption = sqlsrc.Option
+
+// MySQLOption 是 MySQL Source 的构造选项（等价于 SQLOption）。
 type MySQLOption = mysqlds.Option
 
 // MySQL 构造一个 MySQL 数据源（惰性连接：首次 Query 时才建连接）。
 // dsn 形式：user:pass@tcp(host:3306)/db?charset=utf8mb4
 func MySQL(dsn string, opts ...MySQLOption) Source { return mysqlds.New(dsn, opts...) }
 
-// MySQL 选项。
+// Postgres 构造一个 PostgreSQL 数据源（惰性连接，驱动为 pgx v5）。
+// dsn 形式：postgres://user:pass@host:5432/db?sslmode=disable
+// 占位符在 SQL 里照旧写 :name，引擎会按方言渲染成 $1/$2。
+func Postgres(dsn string, opts ...PostgresOption) Source { return pgsrc.New(dsn, opts...) }
+
+// PostgresWithConn 用结构化参数构造 PostgreSQL 数据源。
+func PostgresWithConn(c pgsrc.Conn, opts ...PostgresOption) (Source, error) {
+	return pgsrc.NewWithConn(c, opts...)
+}
+
+// ClickHouse 构造一个 ClickHouse 数据源（惰性连接，驱动为 clickhouse-go v2）。
+// dsn 形式：clickhouse://user:pass@host:9000/db（HTTP 协议用 http://host:8123/db）
+func ClickHouse(dsn string, opts ...ClickHouseOption) Source { return chsrc.New(dsn, opts...) }
+
+// ClickHouseWithConn 用结构化参数构造 ClickHouse 数据源。
+func ClickHouseWithConn(c chsrc.Conn, opts ...ClickHouseOption) (Source, error) {
+	return chsrc.NewWithConn(c, opts...)
+}
+
+// PostgresOption / PostgresConn / ClickHouseOption / ClickHouseConn 是类型别名，
+// 方便调用方不必再 import sources 子包。
+type (
+	PostgresOption   = pgsrc.Option
+	PostgresConn     = pgsrc.Conn
+	ClickHouseOption = chsrc.Option
+	ClickHouseConn   = chsrc.Conn
+)
+
+// SQL 数据源选项（三种类型通用）。
 var (
-	Pool        = mysqlds.Pool
-	ConnMaxLife = mysqlds.ConnMaxLife
-	CheckConn   = mysqlds.CheckConn
-	SQLOpener   = mysqlds.SQLOpener
+	Pool        = sqlsrc.Pool
+	ConnMaxLife = sqlsrc.ConnMaxLife
+	CheckConn   = sqlsrc.CheckConn
+	SQLOpener   = sqlsrc.SQLOpener
 )
 
 // ============================ HTTP 连接器 ============================
