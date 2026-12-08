@@ -228,3 +228,53 @@ func TestConfigAPIReadOnly(t *testing.T) {
 		t.Fatalf("healthz = %d", code)
 	}
 }
+
+func TestCORS(t *testing.T) {
+	eng, _ := ds.New()
+	defer eng.Close()
+	srv := httptest.NewServer(api.New(eng, api.WithCORS("*")))
+	defer srv.Close()
+
+	// 预检
+	req, _ := http.NewRequest(http.MethodOptions, srv.URL+"/config", nil)
+	req.Header.Set("Origin", "http://localhost:5199")
+	req.Header.Set("Access-Control-Request-Method", "PUT")
+	req.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("预检状态码 = %d, want 204", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("Allow-Origin = %q", got)
+	}
+	if !strings.Contains(resp.Header.Get("Access-Control-Allow-Methods"), "PUT") {
+		t.Fatalf("Allow-Methods = %q", resp.Header.Get("Access-Control-Allow-Methods"))
+	}
+
+	// 实际请求也带 CORS 头
+	req2, _ := http.NewRequest(http.MethodGet, srv.URL+"/healthz", nil)
+	req2.Header.Set("Origin", "http://localhost:5199")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("实际请求缺 CORS 头")
+	}
+
+	// 指定来源白名单
+	srv2 := httptest.NewServer(api.New(eng, api.WithCORS("http://a.com")))
+	defer srv2.Close()
+	req3, _ := http.NewRequest(http.MethodOptions, srv2.URL+"/config", nil)
+	req3.Header.Set("Origin", "http://b.com")
+	resp3, _ := http.DefaultClient.Do(req3)
+	resp3.Body.Close()
+	if resp3.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("非白名单来源不应放行")
+	}
+}

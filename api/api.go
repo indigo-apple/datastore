@@ -50,10 +50,22 @@ type cfg struct {
 	noQuery  bool
 	maxRows  int
 	debugErr bool
+	cors     *corsRule
 }
 
 // WithToken 要求所有请求带 Authorization: Bearer <token>。
 func WithToken(token string) Option { return func(c *cfg) { c.token = token } }
+
+// WithCORS 允许浏览器跨域访问。origins 传 "*" 表示任意来源，
+// 也可以传具体来源（http://localhost:5199）。
+// 不带 cookie（不使用 Allow-Credentials），鉴权走 Authorization 头。
+func WithCORS(origins ...string) Option {
+	return func(c *cfg) {
+		if len(origins) > 0 {
+			c.cors = newCORSRule(origins)
+		}
+	}
+}
 
 // ReadOnly 只对外提供查看接口，所有写操作返回 403。
 func ReadOnly() Option { return func(c *cfg) { c.readOnly = true } }
@@ -105,9 +117,12 @@ type handler struct {
 	cfg *cfg
 }
 
-// guard 做鉴权与只读拦截。
+// guard 做 CORS、鉴权与只读拦截。
 func (h *handler) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.cfg.cors.apply(w, r) { // 预检请求已处理
+			return
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if h.cfg.token != "" {
 			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")

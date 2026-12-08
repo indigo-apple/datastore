@@ -211,6 +211,16 @@ mux.Handle("/ds/", http.StripPrefix("/ds", api.New(eng,
 错误统一为 `{"error":"...","kind":"bad_request"}`，状态码按错误分类映射
 （400 参数/配置、404 不存在、429 限流、502 源不可用、504 超时）。
 
+浏览器跨域用 `api.WithCORS("*")`（或不带 cookie 的具体来源）。仓库里带了一个可直接跑的服务：
+
+```bash
+go run ./cmd/datastore-server -addr :8099 -cors '*'          # 空配置启动
+go run ./cmd/datastore-server -spec config.json -token s3cret # 加载初始配置 + 鉴权
+```
+
+配套的管理界面见 [datastore-ui](https://github.com/indigo-apple/datastore-ui)：
+在浏览器里配数据源 / 数据集、跑查询、导入导出配置。
+
 ## 新增一种数据源
 
 在 `sources/<name>/` 下实现 `core.Driver` 即可，不用碰引擎：
