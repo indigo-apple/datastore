@@ -60,19 +60,27 @@ func main() {
 	fmt.Println("== New(CheckConn=true) OK, rev =", eng.Rev())
 
 	cur, err := eng.Query(ctx, "orders", nil)
-	if err != nil { panic(err) }
+	if err != nil {
+		panic(err)
+	}
 	dump("无参数（条件全部消失，SQL 照跑）", cur)
 
 	cur, err = eng.Query(ctx, "orders", ds.Params{"status": "paid"})
-	if err != nil { panic(err) }
+	if err != nil {
+		panic(err)
+	}
 	dump(`status="paid"`, cur)
 
 	cur, err = eng.Query(ctx, "orders", ds.Params{"ids": []int64{1, 3}})
-	if err != nil { panic(err) }
+	if err != nil {
+		panic(err)
+	}
 	dump("ids=[1,3] → IN (?,?)", cur)
 
 	cur, err = eng.Query(ctx, "orders", ds.Params{"sort": "amount_desc"})
-	if err != nil { panic(err) }
+	if err != nil {
+		panic(err)
+	}
 	dump("sort=amount_desc（白名单）", cur)
 
 	_, err = eng.Query(ctx, "orders", ds.Params{"sort": "id; DROP TABLE orders"})
@@ -84,7 +92,9 @@ func main() {
 	))
 	fmt.Printf("\n== Apply 新增 orders_v2 ==\n  new rev=%d err=%v\n", rev, err)
 	cur, err = eng.Query(ctx, "orders_v2", nil)
-	if err != nil { panic(err) }
+	if err != nil {
+		panic(err)
+	}
 	dump("orders_v2（热替换后立即可查）", cur)
 
 	s := eng.Snapshot()

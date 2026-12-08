@@ -71,6 +71,27 @@ func SQLOpener(f func(driver, dsn string) (*sql.DB, error)) MySQLOption {
 
 func (s *mysqlSource) Type() string { return "mysql" }
 
+// SpecMasked 导出脱敏后的配置（密码替换为 ***）。
+func (s *mysqlSource) SpecMasked() SourceSpec {
+	out := SourceSpec{Type: "mysql", DSN: maskDSN(s.dsn), Pool: s.pool, CheckConn: s.check}
+	if s.life > 0 {
+		out.ConnMaxLife = s.life.String()
+	}
+	return out
+}
+
+// maskDSN 把 DSN 中的密码替换成 ***。
+func maskDSN(dsn string) string {
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return "<invalid-dsn>"
+	}
+	if cfg.Passwd != "" {
+		cfg.Passwd = "***"
+	}
+	return cfg.FormatDSN()
+}
+
 // describe 返回脱敏后的连接描述（不含账号密码）。
 func (s *mysqlSource) describe() string {
 	cfg, err := mysql.ParseDSN(s.dsn)

@@ -115,6 +115,37 @@ func HTTPClient(c *http.Client) HTTPOption {
 func (s *httpSource) Type() string { return "http" }
 func (s *httpSource) Close() error { return nil }
 
+// SpecMasked 导出脱敏后的配置（token / header 值替换为 ***）。
+func (s *httpSource) SpecMasked() SourceSpec {
+	out := SourceSpec{Type: "http", PassThroughQuery: s.passThrough}
+	if s.base != nil {
+		out.BaseURL = s.base.Scheme + "://" + s.base.Host + strings.TrimRight(s.base.Path, "/")
+	}
+	if s.bearer != "" {
+		out.Bearer = "***"
+	}
+	if len(s.headers) > 0 {
+		out.Headers = make(map[string]string, len(s.headers))
+		for k := range s.headers {
+			out.Headers[k] = "***"
+		}
+	}
+	if s.bucket != nil {
+		out.QPS = s.bucket.rate
+	}
+	if s.maxRetries != 2 {
+		n := s.maxRetries
+		out.MaxRetries = &n
+	}
+	if s.retryBase > 0 {
+		out.RetryBase = s.retryBase.String()
+	}
+	if s.client != nil && s.client.Timeout > 0 {
+		out.ClientTimeout = s.client.Timeout.String()
+	}
+	return out
+}
+
 // describe 返回脱敏后的连接描述（不含 token / query）。
 func (s *httpSource) describe() string {
 	if s.base == nil {

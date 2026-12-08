@@ -158,11 +158,12 @@ func buildRuntime(cfg *engineConfig, rev int64, prev *runtime) (*runtime, error)
 
 // Engine 持有当前生效的一整套配置，支持原子热替换。
 type Engine struct {
-	cur    atomic.Pointer[runtime]
-	rev    atomic.Int64
-	hooks  Hooks
-	mu     sync.Mutex
-	closed atomic.Bool
+	cur      atomic.Pointer[runtime]
+	rev      atomic.Int64
+	hooks    Hooks
+	mu       sync.Mutex
+	closed   atomic.Bool
+	lastSpec atomic.Pointer[Spec] // 最近一次 ApplySpec 的原始配置（供 Export(WithSecrets)）
 }
 
 // New 构造引擎。默认惰性连接：不会主动连数据库。
@@ -318,6 +319,7 @@ func (e *Engine) Apply(opts ...EngineOption) (int64, error) {
 	}
 	e.cur.Store(rt)
 	e.rev.Store(newRev)
+	e.lastSpec.Store(nil) // 经过 Go 选项修改后，缓存的原 Spec 不再可信
 	go retire(prev)
 	e.hooks.reload(ReloadEvent{Rev: newRev, Added: diffNames(prev.sets, rt.sets),
 		Changed: changedNames(prev.sets, rt.sets),
