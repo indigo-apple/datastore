@@ -660,18 +660,49 @@ ds.WithHooks(ds.Hooks{
 3. **校验**：把迁移里 `CREATE TABLE` 声明的表跟 `information_schema` 实际存在的表对比，缺一张就报错
 4. 从 `ds_config` 读配置 → `ApplySpec(replace)` 热加载
 
-之后每次通过 API 改配置（PUT/DELETE），都会把**整份** `Spec`（含明文凭据）原子写回 `ds_config` 一行；
+之后每次通过 API 改配置（PUT/DELETE），按**实体**写入对应的版本表（含明文凭据）；
 落库失败会明确返回「配置已生效，但保存到数据库失败（重启会丢失）」。
 
-表结构：
+表结构（开发阶段只保留 **一份** 最新 DDL：`ddl/0001_init.sql`）：
 
 | 表 | 作用 |
 |---|---|
-| `ds_config` | 一行（`id=1`）存整份配置 JSON，`rev` 每次写入 +1 |
+| `ds_source` | 数据源，每个版本一行；`applied=1` 的那行是当前生效配置 |
+| `ds_dataset` | 数据集，每个版本一行；多一列 `source` 用于按数据源筛选 |
+| `ds_config` | 早期「一行存整份配置」，仅作为老库升级的播种来源保留 |
 | `ds_schema_migrations` | 已执行的迁移序号，保证迁移幂等 |
 
-**加迁移的正确姿势**：新增 `ddl/0002_xxx.sql`（序号必须连续），里面只写增量 DDL；
-下次启动自动执行并校验。迁移文件一旦提交就不要改内容——已应用过的不会重跑。
+### 版本与回滚语义
+
+| 操作 | 存储行为 |
+|---|---|
+| 保存实体 | 内容变了才插一行 `v(n+1)` 并 `applied=1`，其余置 0（同一个事务）；内容没变不产生新版本 |
+| 回滚 | 目标版本 `applied=1`、其余置 0，**不新增重复记录** |
+| 删除实体 | 该 name 所有版本 `applied=0`，历史保留（仍可查、可再回滚） |
+| 删除历史版本 | 物理删除一行；正在生效的版本不允许删 |
+
+每个实体至多一行 `applied=1`。列表接口只返回 `applied=1` 的实体，并附带 `version` / `updated_at`；
+`created_at` 由应用写入 UTC 墙钟时间，不依赖 MySQL 服务器时区（容器默认 UTC，直接用
+`CURRENT_TIMESTAMP` 会与本地时间差 8 小时）。
+
+检索参数（sources / datasets 通用）：`q=` 名称子串、`since=` / `until=` 修改时间、
+`version=` 版本号；datasets 额外支持 `source=` 按数据源过滤。
+
+历史接口：
+
+```
+GET    /sources/{name}/versions              版本列表（含 applied 标记）
+GET    /sources/{name}/versions/{v}          某个版本的正文
+POST   /sources/{name}/versions/{v}/restore  回滚（切 applied，不新增记录）
+DELETE /sources/{name}/versions/{v}          删除一条历史版本
+```
+
+datasets 同名接口同上。`description` 字段（数据源/数据集都可选填）只用于展示与检索，
+不参与运行时；它随配置一起持久化，重启后仍在。
+
+**加迁移的正确姿势**：开发阶段直接把最终结构写进 `ddl/0001_init.sql`（新用户部署只需要这一份，
+不必理解历史演进）。进入稳定期后若还要改结构，再新增 `ddl/0002_xxx.sql`（序号连续），
+迁移文件一旦提交就不要改内容——已应用过的不会重跑。
 
 ```bash
 # 只跑迁移和结构校验，不启动 HTTP

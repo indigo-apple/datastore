@@ -14,18 +14,31 @@
 //	GET    /healthz                  存活 + 当前配置版本
 //	GET    /config                   当前配置（spec + snapshot + rev）
 //	PUT    /config?mode=merge|replace 整份应用配置（body 为 datastore.Spec 的 JSON）
-//	GET    /sources                  所有数据源（脱敏）
+//	GET    /sources                  所有数据源（含 version / updated_at；可过滤）
 //	PUT    /sources                  新增/替换一个数据源（body 为 SourceSpec）
 //	POST   /sources/test             用 body 里的 SourceSpec 测一次连通性（不保存）
 //	GET    /sources/{name}           单个数据源
 //	DELETE /sources/{name}           删除数据源（仍被引用则 409）
 //	POST   /sources/{name}/test      测试一个已保存的数据源
-//	GET    /datasets                 所有查询对象
+//	GET    /sources/{name}/versions  历史版本列表
+//	GET    /sources/{name}/versions/{version}  某个版本的正文
+//	POST   /sources/{name}/versions/{version}/restore  回滚到该版本（切换 applied，不新增记录）
+//	DELETE /sources/{name}/versions/{version}         删除一条历史版本（生效中的不可删）
+//	GET    /datasets                 所有查询对象（含 version / updated_at；可过滤）
 //	PUT    /datasets                 新增/替换一个查询对象（body 为 DataSetSpec）
 //	POST   /datasets/test            用 body 里的 {dataset,params,limit} 试跑（不保存）
 //	GET    /datasets/{name}          单个查询对象（配置 + 运行时信息）
 //	DELETE /datasets/{name}          删除查询对象
+//	GET    /datasets/{name}/versions 历史版本列表
+//	GET    /datasets/{name}/versions/{version}  某个版本的正文
+//	POST   /datasets/{name}/versions/{version}/restore  回滚到该版本
 //	POST   /datasets/{name}/query    以给定参数执行查询，返回若干行
+//
+// 列表检索参数（sources / datasets 通用）：
+//
+//	q=名称子串  since=2026-12-01  until=2026-12-09  version=3  source=<数据源名>(仅 datasets)
+//
+// since/until 支持 2006-01-02、2006-01-02 15:04:05、RFC3339；until 只给日期时含当天。
 package api
 
 import (
@@ -33,9 +46,12 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,19 +72,43 @@ type cfg struct {
 	debugErr bool
 	cors     *corsRule
 	store    ConfigStore
+	history  HistoryStore
 }
 
-// ConfigStore 是配置持久化后端（可选）。
+// ConfigStore 是配置持久化后端（可选），按实体写入。
 //
-// api 只负责「写成功后回写整份配置」；存在哪、怎么存由调用方决定
-// （内置实现见 store/mysqlstore）。
+// 每个实体一份历史：内容变才产生新版本；ApplyVersion 负责把某个旧版本
+// 变回生效版本（回滚，不新增记录）；DeleteVersion 删除一条历史版本。
+// 内置实现见 store/mysqlstore。
 type ConfigStore interface {
-	Save(ctx context.Context, spec ds.Spec) error
+	SaveSource(ctx context.Context, spec ds.SourceSpec) (int, error)
+	RemoveSource(ctx context.Context, name string) (int, error)
+	SaveDataSet(ctx context.Context, spec ds.DataSetSpec) (int, error)
+	RemoveDataSet(ctx context.Context, name string) (int, error)
+	ApplyVersion(ctx context.Context, kind, name string, version int) error
+	DeleteVersion(ctx context.Context, kind, name string, version int) error
 }
 
-// WithStore 让每次配置变更成功后自动回写持久化后端。
+// HistoryStore 是历史版本查询后端（可选）。
+//
+// 拆成两个接口是为了让「只写不读」的调用方不必实现查询，反之亦然；
+// 内置实现 store/mysqlstore 同时满足两者。
+type HistoryStore interface {
+	ListFiltered(ctx context.Context, kind string, f ds.ListFilter) ([]ds.VersionMeta, error)
+	ListVersions(ctx context.Context, kind, name string) ([]ds.VersionMeta, error)
+	GetVersion(ctx context.Context, kind, name string, version int) (ds.VersionEntry, error)
+	LatestNames(ctx context.Context, kind string) ([]string, error)
+}
+
+// WithStore 让每次配置变更成功后按实体回写持久化后端。
 func WithStore(s ConfigStore) Option {
 	return func(c *cfg) { c.store = s }
+}
+
+// WithHistory 打开历史版本查询接口（列表 metadata、/versions、/restore）。
+// 不配置时只有版本元数据的接口返回 501，配置管理本身照常可用。
+func WithHistory(s HistoryStore) Option {
+	return func(c *cfg) { c.history = s }
 }
 
 // WithToken 要求所有请求带 Authorization: Bearer <token>。
@@ -121,12 +161,20 @@ func New(eng *ds.Engine, opts ...Option) http.Handler {
 	mux.HandleFunc("GET /sources/{name}", h.getSource)
 	mux.HandleFunc("DELETE /sources/{name}", h.deleteSource)
 	mux.HandleFunc("POST /sources/{name}/test", h.testSavedSource)
+	mux.HandleFunc("GET /sources/{name}/versions", h.listSourceVersions)
+	mux.HandleFunc("GET /sources/{name}/versions/{version}", h.getSourceVersion)
+	mux.HandleFunc("POST /sources/{name}/versions/{version}/restore", h.restoreSource)
+	mux.HandleFunc("DELETE /sources/{name}/versions/{version}", h.deleteSourceVersion)
 
 	mux.HandleFunc("GET /datasets", h.listDataSets)
 	mux.HandleFunc("PUT /datasets", h.putDataSet)
 	mux.HandleFunc("POST /datasets/test", h.testDataSet)
 	mux.HandleFunc("GET /datasets/{name}", h.getDataSet)
 	mux.HandleFunc("DELETE /datasets/{name}", h.deleteDataSet)
+	mux.HandleFunc("GET /datasets/{name}/versions", h.listDataSetVersions)
+	mux.HandleFunc("GET /datasets/{name}/versions/{version}", h.getDataSetVersion)
+	mux.HandleFunc("POST /datasets/{name}/versions/{version}/restore", h.restoreDataSet)
+	mux.HandleFunc("DELETE /datasets/{name}/versions/{version}", h.deleteDataSetVersion)
 	if !c.noQuery {
 		mux.HandleFunc("POST /datasets/{name}/query", h.query)
 	}
@@ -160,24 +208,33 @@ func (h *handler) guard(next http.Handler) http.Handler {
 	})
 }
 
-// persist 把当前生效配置（含明文凭据）回写到持久化后端。
-//
-// 先把变更应用到引擎、再落库：落库失败时配置已经生效，所以返回错误时必须
-// 明确告诉调用方"生效了但没存下来"，否则他会以为重启后还在。
-func (h *handler) persist(r *http.Request) error {
+// ============================ 持久化 ============================
+
+// saveSource 把一条数据源落库并返回它的版本号（无 store 时返回 0）。
+func (h *handler) saveSource(ctx context.Context, spec ds.SourceSpec) (int, error) {
 	if h.cfg.store == nil {
-		return nil
+		return 0, nil
 	}
-	return h.cfg.store.Save(r.Context(), h.eng.Export(ds.WithSecrets()))
+	return h.cfg.store.SaveSource(ctx, spec)
 }
 
-// persistOrFail 落库失败时回 500 并说明配置已生效。
-func (h *handler) persistOrFail(w http.ResponseWriter, r *http.Request) bool {
-	if err := h.persist(r); err != nil {
-		writeErr(w, http.StatusInternalServerError, "配置已生效，但保存到数据库失败（重启会丢失）: "+err.Error())
-		return false
+// saveDataSet 把一条数据集落库并返回它的版本号。
+func (h *handler) saveDataSet(ctx context.Context, spec ds.DataSetSpec) (int, error) {
+	if h.cfg.store == nil {
+		return 0, nil
 	}
-	return true
+	return h.cfg.store.SaveDataSet(ctx, spec)
+}
+
+// persistOrFail 在保存失败时回 500 并说明「配置已生效但没存下来」。
+// 变更先应用到引擎、再落库：顺序反过来的话，落库成功而 apply 失败会留下
+// 一份从未生效过的版本。
+func (h *handler) persistOrFail(w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return true
+	}
+	writeErr(w, http.StatusInternalServerError, "配置已生效，但保存到数据库失败（重启会丢失）: "+err.Error())
+	return false
 }
 
 // ============================ 查看 ============================
@@ -201,8 +258,134 @@ func (h *handler) getConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *handler) listSources(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"sources": h.eng.Export().Sources})
+// listMeta 读取列表用的版本元信息。
+//
+//	filtered=false  没有检索条件，调用方按名称列出全部实体，只是顺手补上版本号/时间
+//	filtered=true   命中检索条件，order 给出应展示的名称顺序（按修改时间倒序）
+//
+// 没有配置 HistoryStore 时返回空结果，调用方就退化成「只有配置、没有版本信息」。
+type listMeta struct {
+	byName   map[string]ds.VersionMeta
+	order    []string
+	filtered bool
+}
+
+func (h *handler) listMeta(ctx context.Context, kind string, vals url.Values) (listMeta, error) {
+	out := listMeta{byName: map[string]ds.VersionMeta{}}
+	if h.cfg.history == nil {
+		return out, nil
+	}
+	f, err := parseListFilter(vals)
+	if err != nil {
+		return out, err
+	}
+	out.filtered = f.Q != "" || f.Since != nil || f.Until != nil || f.Version != nil || f.Source != ""
+	metas, err := h.cfg.history.ListFiltered(ctx, kind, f)
+	if err != nil {
+		return out, err
+	}
+	for _, m := range metas {
+		out.byName[m.Name] = m
+		out.order = append(out.order, m.Name)
+	}
+	return out, nil
+}
+
+// parseListFilter 从 url 里解析 q/since/until/version/all。
+// 时间接受 2006-01-02、2006-01-02 15:04:05、RFC3339；只给日期的 until 含当天。
+func parseListFilter(vals url.Values) (ds.ListFilter, error) {
+	f := ds.ListFilter{
+		Q:      strings.TrimSpace(vals.Get("q")),
+		Source: strings.TrimSpace(vals.Get("source")),
+	}
+	if s := strings.TrimSpace(vals.Get("since")); s != "" {
+		t, _, err := parseFlexTime(s)
+		if err != nil {
+			return f, fmt.Errorf("since 时间格式不对: %v（用 2006-01-02 或 2006-01-02 15:04:05）", err)
+		}
+		f.Since = &t
+	}
+	if s := strings.TrimSpace(vals.Get("until")); s != "" {
+		t, dateOnly, err := parseFlexTime(s)
+		if err != nil {
+			return f, fmt.Errorf("until 时间格式不对: %v（用 2006-01-02 或 2006-01-02 15:04:05）", err)
+		}
+		if dateOnly {
+			// 只看日期时，"到 12-09" 的语义是含 12-09 全天。
+			t = t.Add(24*time.Hour - time.Millisecond)
+		}
+		f.Until = &t
+	}
+	if s := strings.TrimSpace(vals.Get("version")); s != "" {
+		v, err := strconv.Atoi(s)
+		if err != nil || v <= 0 {
+			return f, fmt.Errorf("version 必须是正整数: %q", s)
+		}
+		f.Version = &v
+	}
+	return f, nil
+}
+
+// parseFlexTime 解析几种常见时间写法，dateOnly 表示只给了日期。
+func parseFlexTime(s string) (t time.Time, dateOnly bool, err error) {
+	for _, layout := range []string{"2006-01-02", "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+		if tm, e := time.ParseInLocation(layout, s, time.Local); e == nil {
+			return tm, layout == "2006-01-02", nil
+		}
+	}
+	if tm, e := time.Parse(time.RFC3339, s); e == nil {
+		return tm.Local(), false, nil
+	}
+	return time.Time{}, false, fmt.Errorf("无法解析 %q", s)
+}
+
+// listSources 返回全部数据源，附带最新版本号与修改时间。
+// 带检索条件时只返回命中的条目，并按修改时间倒序。
+func (h *handler) listSources(w http.ResponseWriter, r *http.Request) {
+	sp := h.eng.Export()
+	meta, err := h.listMeta(r.Context(), ds.KindSource, r.URL.Query())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	byName := make(map[string]ds.SourceSpec, len(sp.Sources))
+	for _, s := range sp.Sources {
+		byName[s.Name] = s
+	}
+	type item struct {
+		ds.SourceSpec
+		Version   int        `json:"version,omitempty"`
+		UpdatedAt *time.Time `json:"updated_at,omitempty"`
+	}
+	build := func(name string) (item, bool) {
+		s, ok := byName[name]
+		if !ok {
+			return item{}, false
+		}
+		it := item{SourceSpec: s}
+		if m, ok := meta.byName[name]; ok {
+			it.Version = m.Version
+			at := m.CreatedAt
+			it.UpdatedAt = &at
+		}
+		return it, true
+	}
+	out := make([]item, 0, len(sp.Sources))
+	if meta.filtered {
+		for _, name := range meta.order {
+			if it, ok := build(name); ok {
+				out = append(out, it)
+			}
+		}
+	} else {
+		for _, s := range sp.Sources {
+			if it, ok := build(s.Name); ok {
+				out = append(out, it)
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sources": out})
 }
 
 func (h *handler) getSource(w http.ResponseWriter, r *http.Request) {
@@ -216,26 +399,65 @@ func (h *handler) getSource(w http.ResponseWriter, r *http.Request) {
 	writeErr(w, http.StatusNotFound, "source 不存在: "+name)
 }
 
-func (h *handler) listDataSets(w http.ResponseWriter, _ *http.Request) {
+// listDataSets 返回所有数据集，附带最新版本号与修改时间，支持 q/since/until/version 检索。
+func (h *handler) listDataSets(w http.ResponseWriter, r *http.Request) {
 	sp := h.eng.Export()
 	snap := h.eng.Snapshot()
+	meta, err := h.listMeta(r.Context(), ds.KindDataSet, r.URL.Query())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	infos := make(map[string]ds.DataSetInfo, len(snap.DataSets))
 	for _, d := range snap.DataSets {
 		infos[d.Name] = d
 	}
+	byName := make(map[string]ds.DataSetSpec, len(sp.DataSets))
+	for _, d := range sp.DataSets {
+		byName[d.Name] = d
+	}
 	type item struct {
 		ds.DataSetSpec
-		Params []string `json:"discovered_params,omitempty"`
+		Params    []string   `json:"discovered_params,omitempty"`
+		Version   int        `json:"version,omitempty"`
+		UpdatedAt *time.Time `json:"updated_at,omitempty"`
 	}
-	out := make([]item, 0, len(sp.DataSets))
-	for _, d := range sp.DataSets {
+	build := func(name string) (item, bool) {
+		d, ok := byName[name]
+		if !ok {
+			return item{}, false
+		}
 		it := item{DataSetSpec: d}
-		if info, ok := infos[d.Name]; ok {
+		if info, ok := infos[name]; ok {
 			it.Params = info.Params
 		}
-		out = append(out, it)
+		if m, ok := meta.byName[name]; ok {
+			it.Version = m.Version
+			at := m.CreatedAt
+			it.UpdatedAt = &at
+		}
+		return it, true
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	out := make([]item, 0, len(sp.DataSets))
+	if meta.filtered {
+		for _, name := range meta.order {
+			if it, ok := build(name); ok {
+				out = append(out, it)
+			}
+		}
+	} else {
+		// 没有 HistoryStore 时也得让 source 过滤生效（有 HistoryStore 时存储层已经筛过）
+		src := strings.TrimSpace(r.URL.Query().Get("source"))
+		for _, d := range sp.DataSets {
+			if src != "" && d.Source != src {
+				continue
+			}
+			if it, ok := build(d.Name); ok {
+				out = append(out, it)
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"datasets": out})
 }
 
@@ -278,13 +500,60 @@ func (h *handler) putConfig(w http.ResponseWriter, r *http.Request) {
 		writeAPIErr(w, err)
 		return
 	}
+	// replace 模式要删掉没列出来的实体：先把「现在有哪些」记下来，
+	// apply 之后就查不到了（引擎里已经没了）。
+	var staleSources, staleDataSets []string
+	if mode == ds.ApplyReplace && h.cfg.history != nil {
+		if names, err := h.cfg.history.LatestNames(r.Context(), ds.KindSource); err == nil {
+			keep := make(map[string]bool, len(spec.Sources))
+			for _, s := range spec.Sources {
+				keep[s.Name] = true
+			}
+			for _, n := range names {
+				if !keep[n] {
+					staleSources = append(staleSources, n)
+				}
+			}
+		}
+		if names, err := h.cfg.history.LatestNames(r.Context(), ds.KindDataSet); err == nil {
+			keep := make(map[string]bool, len(spec.DataSets))
+			for _, d := range spec.DataSets {
+				keep[d.Name] = true
+			}
+			for _, n := range names {
+				if !keep[n] {
+					staleDataSets = append(staleDataSets, n)
+				}
+			}
+		}
+	}
 	rev, err := h.eng.ApplySpec(spec, mode)
 	if err != nil {
 		writeApplyErr(w, err, rev)
 		return
 	}
-	if !h.persistOrFail(w, r) {
-		return
+	// 逐条记版本：只有内容真的变了才会产生新版本，所以整份提交也不会刷版本。
+	for _, s := range spec.Sources {
+		if _, err := h.saveSource(r.Context(), s); !h.persistOrFail(w, err) {
+			return
+		}
+	}
+	for _, d := range spec.DataSets {
+		if _, err := h.saveDataSet(r.Context(), d); !h.persistOrFail(w, err) {
+			return
+		}
+	}
+	if h.cfg.store != nil {
+		for _, name := range staleSources {
+			if _, err := h.cfg.store.RemoveSource(r.Context(), name); !h.persistOrFail(w, err) {
+				return
+			}
+		}
+		for _, name := range staleDataSets {
+			if _, err := h.cfg.store.RemoveDataSet(r.Context(), name); !h.persistOrFail(w, err) {
+				return
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "mode": mode.String()})
 }
@@ -304,10 +573,11 @@ func (h *handler) putSource(w http.ResponseWriter, r *http.Request) {
 		writeApplyErr(w, err, rev)
 		return
 	}
-	if !h.persistOrFail(w, r) {
+	ver, err := h.saveSource(r.Context(), spec)
+	if !h.persistOrFail(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name, "version": ver})
 }
 
 func (h *handler) putDataSet(w http.ResponseWriter, r *http.Request) {
@@ -321,10 +591,11 @@ func (h *handler) putDataSet(w http.ResponseWriter, r *http.Request) {
 		writeApplyErr(w, err, rev)
 		return
 	}
-	if !h.persistOrFail(w, r) {
+	ver, err := h.saveDataSet(r.Context(), spec)
+	if !h.persistOrFail(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name, "version": ver})
 }
 
 func (h *handler) deleteSource(w http.ResponseWriter, r *http.Request) {
@@ -334,8 +605,10 @@ func (h *handler) deleteSource(w http.ResponseWriter, r *http.Request) {
 		writeApplyErr(w, err, rev)
 		return
 	}
-	if !h.persistOrFail(w, r) {
-		return
+	if h.cfg.store != nil {
+		if _, err := h.cfg.store.RemoveSource(r.Context(), name); !h.persistOrFail(w, err) {
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "removed": name})
 }
@@ -347,10 +620,208 @@ func (h *handler) deleteDataSet(w http.ResponseWriter, r *http.Request) {
 		writeApplyErr(w, err, rev)
 		return
 	}
-	if !h.persistOrFail(w, r) {
-		return
+	if h.cfg.store != nil {
+		if _, err := h.cfg.store.RemoveDataSet(r.Context(), name); !h.persistOrFail(w, err) {
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "removed": name})
+}
+
+// ============================ 历史版本 ============================
+
+// noHistory 在没有配置 HistoryStore 时统一回 501。
+func (h *handler) noHistory(w http.ResponseWriter) bool {
+	if h.cfg.history == nil {
+		writeErr(w, http.StatusNotImplemented, "未启用历史版本（启动时未提供 HistoryStore）")
+		return true
+	}
+	return false
+}
+
+// pathVersion 解析路径里的版本号。
+func pathVersion(r *http.Request) (int, error) {
+	s := r.PathValue("version")
+	v, err := strconv.Atoi(s)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("版本号必须是正整数: %q", s)
+	}
+	return v, nil
+}
+
+func (h *handler) listSourceVersions(w http.ResponseWriter, r *http.Request) {
+	if h.noHistory(w) {
+		return
+	}
+	h.listVersions(w, r, ds.KindSource)
+}
+
+func (h *handler) listDataSetVersions(w http.ResponseWriter, r *http.Request) {
+	if h.noHistory(w) {
+		return
+	}
+	h.listVersions(w, r, ds.KindDataSet)
+}
+
+func (h *handler) listVersions(w http.ResponseWriter, r *http.Request, kind string) {
+	name := r.PathValue("name")
+	metas, err := h.cfg.history.ListVersions(r.Context(), kind, name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if metas == nil {
+		metas = []ds.VersionMeta{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":     name,
+		"kind":     kind,
+		"versions": metas,
+	})
+}
+
+func (h *handler) getSourceVersion(w http.ResponseWriter, r *http.Request) {
+	if h.noHistory(w) {
+		return
+	}
+	h.getVersion(w, r, ds.KindSource)
+}
+
+func (h *handler) getDataSetVersion(w http.ResponseWriter, r *http.Request) {
+	if h.noHistory(w) {
+		return
+	}
+	h.getVersion(w, r, ds.KindDataSet)
+}
+
+func (h *handler) getVersion(w http.ResponseWriter, r *http.Request, kind string) {
+	name := r.PathValue("name")
+	v, err := pathVersion(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	entry, err := h.cfg.history.GetVersion(r.Context(), kind, name, v)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":       entry.Name,
+		"kind":       kind,
+		"version":    entry.Version,
+		"created_at": entry.CreatedAt,
+		"applied":    entry.Applied,
+		"spec":       entry.Spec,
+	})
+}
+
+func (h *handler) restoreSource(w http.ResponseWriter, r *http.Request) {
+	if h.noHistory(w) {
+		return
+	}
+	name := r.PathValue("name")
+	v, err := pathVersion(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	entry, err := h.cfg.history.GetVersion(r.Context(), ds.KindSource, name, v)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	var spec ds.SourceSpec
+	if err := json.Unmarshal(entry.Spec, &spec); err != nil {
+		writeErr(w, http.StatusInternalServerError, "历史版本 JSON 损坏: "+err.Error())
+		return
+	}
+	if spec.SecretsMasked {
+		writeErr(w, http.StatusBadRequest, "该历史版本的密钥已脱敏，无法直接回滚")
+		return
+	}
+	rev, err := h.eng.ApplySpec(ds.Spec{Sources: []ds.SourceSpec{spec}}, ds.ApplyMerge)
+	if err != nil {
+		writeApplyErr(w, err, rev)
+		return
+	}
+	// 不新增记录：把目标版本的 applied 置 1、原版本置 0（同一个事务）。
+	if h.cfg.store != nil {
+		if err := h.cfg.store.ApplyVersion(r.Context(), ds.KindSource, name, v); !h.persistOrFail(w, err) {
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "rev": rev, "name": name, "applied_version": v,
+	})
+}
+
+func (h *handler) restoreDataSet(w http.ResponseWriter, r *http.Request) {
+	if h.noHistory(w) {
+		return
+	}
+	name := r.PathValue("name")
+	v, err := pathVersion(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	entry, err := h.cfg.history.GetVersion(r.Context(), ds.KindDataSet, name, v)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	var spec ds.DataSetSpec
+	if err := json.Unmarshal(entry.Spec, &spec); err != nil {
+		writeErr(w, http.StatusInternalServerError, "历史版本 JSON 损坏: "+err.Error())
+		return
+	}
+	rev, err := h.eng.ApplySpec(ds.Spec{DataSets: []ds.DataSetSpec{spec}}, ds.ApplyMerge)
+	if err != nil {
+		writeApplyErr(w, err, rev)
+		return
+	}
+	if h.cfg.store != nil {
+		if err := h.cfg.store.ApplyVersion(r.Context(), ds.KindDataSet, name, v); !h.persistOrFail(w, err) {
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "rev": rev, "name": name, "applied_version": v,
+	})
+}
+
+func (h *handler) deleteSourceVersion(w http.ResponseWriter, r *http.Request) {
+	if h.noHistory(w) {
+		return
+	}
+	h.deleteVersion(w, r, ds.KindSource)
+}
+
+func (h *handler) deleteDataSetVersion(w http.ResponseWriter, r *http.Request) {
+	if h.noHistory(w) {
+		return
+	}
+	h.deleteVersion(w, r, ds.KindDataSet)
+}
+
+// deleteVersion 物理删除一条历史版本。当前生效的版本会被存储层拒绝（400）。
+func (h *handler) deleteVersion(w http.ResponseWriter, r *http.Request, kind string) {
+	if h.cfg.store == nil {
+		writeErr(w, http.StatusNotImplemented, "未启用版本存储（启动时未提供 ConfigStore）")
+		return
+	}
+	name := r.PathValue("name")
+	v, err := pathVersion(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.cfg.store.DeleteVersion(r.Context(), kind, name, v); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name, "removed_version": v})
 }
 
 // ============================ 查询 ============================

@@ -154,6 +154,33 @@ type Engine struct {
 	hooks  Hooks
 	mu     sync.Mutex
 	closed atomic.Bool
+
+	// desc 记录每个实体的「描述」这类纯展示元数据。
+	// 它不参与运行（不影响查询），但必须能随 Export 原样导出——
+	// 否则存进库里再读出来，描述就丢了。key 形如 "source:crm"。
+	descMu sync.RWMutex
+	desc   map[string]string
+}
+
+// setDescription 记录实体的描述（纯展示元数据）。空串表示清掉。
+func (e *Engine) setDescription(kind, name, desc string) {
+	e.descMu.Lock()
+	defer e.descMu.Unlock()
+	if e.desc == nil {
+		e.desc = map[string]string{}
+	}
+	if desc == "" {
+		delete(e.desc, kind+":"+name)
+		return
+	}
+	e.desc[kind+":"+name] = desc
+}
+
+// description 读回实体的描述。
+func (e *Engine) description(kind, name string) string {
+	e.descMu.RLock()
+	defer e.descMu.RUnlock()
+	return e.desc[kind+":"+name]
 }
 
 // New 构造引擎。默认惰性连接：不会主动连数据库。

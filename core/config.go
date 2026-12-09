@@ -37,6 +37,8 @@ type Spec struct {
 type SourceSpec struct {
 	Name string `json:"name"`
 	Type string `json:"type"` // mysql | postgres | clickhouse | http
+	// Description 是给人看的用途说明（可空）。只用于配置台展示与检索，不影响运行时。
+	Description string `json:"description,omitempty"`
 
 	// SQL 数据源结构化连接参数（推荐）
 	Host     string            `json:"host,omitempty"`
@@ -105,7 +107,9 @@ type PagerSpec struct {
 type DataSetSpec struct {
 	Name   string `json:"name"`
 	Source string `json:"source"`
-	Kind   string `json:"kind,omitempty"` // sql|http，留空则按 sql/path 推断
+	// Description 是给人看的用途说明（可空）。只用于配置台展示与检索，不影响运行时。
+	Description string `json:"description,omitempty"`
+	Kind        string `json:"kind,omitempty"` // sql|http，留空则按 sql/path 推断
 
 	// SQL
 	SQL           string            `json:"sql,omitempty"`

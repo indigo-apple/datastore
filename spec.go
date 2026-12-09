@@ -313,6 +313,13 @@ func (e *Engine) ApplySpec(sp Spec, mode ApplyMode) (int64, error) {
 	if err != nil {
 		return rev, err
 	}
+	// 记录描述等展示元数据，保证 Export 能原样导出、持久化后不丢。
+	for _, s := range sp.Sources {
+		e.setDescription(KindSource, s.Name, s.Description)
+	}
+	for _, d := range sp.DataSets {
+		e.setDescription(KindDataSet, d.Name, d.Description)
+	}
 	return rev, nil
 }
 
@@ -404,11 +411,14 @@ func (e *Engine) Export(opts ...ExportOption) Spec {
 				ss.SecretsMasked = true
 			}
 		}
+		ss.Description = e.description(KindSource, name)
 		out.Sources = append(out.Sources, ss)
 	}
 	sort.Slice(out.Sources, func(i, j int) bool { return out.Sources[i].Name < out.Sources[j].Name })
 	for _, d := range rt.sets {
-		out.DataSets = append(out.DataSets, d.Spec())
+		one := d.Spec()
+		one.Description = e.description(KindDataSet, d.Name)
+		out.DataSets = append(out.DataSets, one)
 	}
 	sort.Slice(out.DataSets, func(i, j int) bool { return out.DataSets[i].Name < out.DataSets[j].Name })
 	return out

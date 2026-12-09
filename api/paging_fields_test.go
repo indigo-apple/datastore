@@ -14,10 +14,10 @@ type fakePagedCursor struct {
 	hasMore bool
 }
 
-func (f fakePagedCursor) Columns() []string  { return nil }
+func (f fakePagedCursor) Columns() []string    { return nil }
 func (f fakePagedCursor) Total() (int64, bool) { return f.total, f.hasTot }
-func (f fakePagedCursor) Paging() (int, int)  { return f.limit, f.offset }
-func (f fakePagedCursor) HasMore() bool       { return f.hasMore }
+func (f fakePagedCursor) Paging() (int, int)   { return f.limit, f.offset }
+func (f fakePagedCursor) HasMore() bool        { return f.hasMore }
 
 // 列表响应要给出「当前页 / 页大小 / 总数」，与常见接口一致。
 func TestPagingFieldsStandardEnvelope(t *testing.T) {

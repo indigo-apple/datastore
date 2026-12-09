@@ -66,6 +66,14 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// 从「一行存整份配置」升级上来的库：新表还是空的，把 ds_config 拆成 v1 播种进去。
+	// 已经播过（新表有数据）时这里是空操作，不会重复造版本。
+	if n, err := s.SeedFromLegacy(pctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("把旧配置迁移到版本化表失败: %w", err)
+	} else if n > 0 {
+		log.Printf("已把旧的整份配置拆分为 %d 条 v1 记录（ds_source / ds_dataset）", n)
+	}
 	return s, nil
 }
 
@@ -244,40 +252,65 @@ func splitStatements(sqlText string) []string {
 
 // ============================ 配置读写 ============================
 
-// Load 读出当前配置。库里还没有配置时返回 ok=false（不是错误）。
+// Load 读出当前生效配置。库里还没有配置时返回 ok=false（不是错误）。
+//
+// 优先读版本化的 ds_source / ds_dataset 两张表（每个实体取最新未删除版本）；
+// 两表都为空时回退到旧的整份配置 ds_config —— 这是 0002 迁移之前的库，
+// 让老库不用手工搬数据就能直接启动。
 func (s *Store) Load(ctx context.Context) (ds.Spec, bool, error) {
+	sp, ok, err := s.LoadVersioned(ctx)
+	if err != nil {
+		return ds.Spec{}, false, err
+	}
+	if ok {
+		return sp, true, nil
+	}
 	var raw []byte
-	err := s.db.QueryRowContext(ctx, "SELECT spec_json FROM "+configTable+" WHERE id = 1").Scan(&raw)
+	err = s.db.QueryRowContext(ctx, "SELECT spec_json FROM "+configTable+" WHERE id = 1").Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ds.Spec{}, false, nil
 	}
 	if err != nil {
 		return ds.Spec{}, false, fmt.Errorf("读取配置失败: %w", err)
 	}
-	var sp ds.Spec
 	if err := json.Unmarshal(raw, &sp); err != nil {
 		return ds.Spec{}, false, fmt.Errorf("配置 JSON 损坏: %w", err)
 	}
 	return sp, true, nil
 }
 
-// Save 原子写入整份配置（含明文凭据）。
+// Save 把整份配置逐条写进版本化表（内容没变的条目不会产生新版本）。
+//
+// Deprecated: 新代码请按实体调用 SaveSource / SaveDataSet —— 整份写入会把
+// 「谁改了哪一条」糊在一起，也不方便只在某一条变更时记版本。
 func (s *Store) Save(ctx context.Context, sp ds.Spec) error {
-	b, err := json.Marshal(sp)
-	if err != nil {
-		return fmt.Errorf("序列化配置失败: %w", err)
+	for _, src := range sp.Sources {
+		if _, err := s.SaveSource(ctx, src); err != nil {
+			return err
+		}
 	}
-	_, err = s.db.ExecContext(ctx,
-		"INSERT INTO "+configTable+" (id, rev, spec_json) VALUES (1, 1, ?) "+
-			"ON DUPLICATE KEY UPDATE rev = rev + 1, spec_json = VALUES(spec_json)", b)
-	if err != nil {
-		return fmt.Errorf("写入配置失败: %w", err)
+	for _, d := range sp.DataSets {
+		if _, err := s.SaveDataSet(ctx, d); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// Rev 返回配置写入次数（0 表示库里还没有配置）。
+// Rev 返回历史版本总行数（含墓碑，覆盖两类实体）。
+// 语义上等于「配置被写过多少次」，0 表示库里还没有任何配置。
 func (s *Store) Rev(ctx context.Context) (int64, error) {
+	var total int64
+	for _, kind := range []string{ds.KindSource, ds.KindDataSet} {
+		n, err := s.CountVersions(ctx, kind)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if total > 0 {
+		return total, nil
+	}
 	var n int64
 	err := s.db.QueryRowContext(ctx, "SELECT rev FROM "+configTable+" WHERE id = 1").Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {

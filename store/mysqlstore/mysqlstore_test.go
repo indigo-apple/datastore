@@ -65,9 +65,11 @@ func TestMigrateIsIdempotentAndVerified(t *testing.T) {
 
 func TestSaveLoadRoundTrip(t *testing.T) {
 	s, ctx := openTest(t)
-	// 先清掉，保证从"无配置"开始
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM "+configTable); err != nil {
-		t.Fatal(err)
+	// 先清掉，保证从"无配置"开始（版本化两表 + 旧的整份配置表）
+	for _, tbl := range []string{"ds_source", "ds_dataset", configTable} {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, ok, err := s.Load(ctx); err != nil || ok {
 		t.Fatalf("空库应返回 ok=false: ok=%v err=%v", ok, err)

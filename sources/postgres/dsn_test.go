@@ -48,8 +48,8 @@ func TestBuildDSNPortDefaults(t *testing.T) {
 
 func TestBuildDSNErrors(t *testing.T) {
 	cases := []Conn{
-		{Database: "d"},              // 缺 host
-		{Host: "h"},                  // 缺 database
+		{Database: "d"}, // 缺 host
+		{Host: "h"},     // 缺 database
 		{Host: "h", Database: "d", Port: 70000},
 		{Host: "h", Database: "d", SSLMode: "sometimes"},
 	}

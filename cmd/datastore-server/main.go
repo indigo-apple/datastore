@@ -65,7 +65,7 @@ func main() {
 		store = st
 		defer store.Close()
 		log.Println("配置库就绪：DDL 已同步，表结构校验通过")
-		opts = append(opts, api.WithStore(store))
+		opts = append(opts, api.WithStore(store), api.WithHistory(store))
 		if *migrate {
 			log.Println("-migrate 指定，迁移完成后退出")
 			return
