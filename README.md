@@ -29,6 +29,7 @@ datastore/               引擎（New / Apply / Query / Snapshot）+ 配置 API�
 ├── sources/clickhouse/  ClickHouse 连接串语法（native / http，超时兜底）
 ├── sources/http/        HTTP 连接器（Bearer / 限流 / 重试 / 分页 / JSON 取值）
 ├── store/mysqlstore/    可选：把配置持久化到 MySQL（版本化 DDL + 启动校验）
+├── store/sqlitestore/   可选：把配置持久化到本地 SQLite 文件（单机/桌面，无外部依赖）
 └── api/                 可选 HTTP 管理接口（查看与在线改配置、临时查询、测试连接/试跑）
 ```
 
@@ -643,9 +644,11 @@ ds.WithHooks(ds.Hooks{
 
 跨源 JOIN / 聚合、写入与事务、缓存层、配置持久化与 UI、SQL AST 自动删谓词（可选条件必须用 `{{if}}` 包裹）、PostgreSQL/Redis/Kafka（`core.Driver` 接口已留好）。
 
-## 配置持久化（可选，MySQL）
+## 配置持久化（可选：MySQL / SQLite）
 
-引擎本身不存配置。要让「UI 里改的配置重启不丢」，用内置的 `store/mysqlstore`：
+引擎本身不存配置。要让「UI 里改的配置重启不丢」，两个内置后端二选一：
+
+**MySQL（`store/mysqlstore`）**：多实例 / 已有 MySQL 时用。
 
 ```bash
 ./datastore-server \
@@ -653,12 +656,29 @@ ds.WithHooks(ds.Hooks{
     -token $DS_TOKEN
 ```
 
+**SQLite（`store/sqlitestore`）**：单机 / 桌面 / 小部署用，不需要额外起库。
+
+```bash
+./datastore-server -sqlite /var/lib/datastore/ds.db -token $DS_TOKEN
+```
+
+SQLite 版的三条约束（实现里已处理）：
+
+| 项 | 做法 |
+|---|---|
+| 没有 `SELECT ... FOR UPDATE` | 连接串带 `_txlock=immediate`，`BeginTx` 直接拿写锁，读-改-写照样原子 |
+| 单写者 | `journal_mode=WAL` + `busy_timeout=5000`，少量并发写排队而不是报 `SQLITE_BUSY` |
+| 明文凭据 | 库文件预创建并 `chmod 0600`（`-wal` / `-shm` 继承权限） |
+
+**不要把 db 文件放 NFS / 共享卷**：SQLite 的锁在多机共享文件系统上不可靠，多实例部署请用 MySQL。
+
 启动流程是固定的四步，任何一步失败都直接退出（不会带着残缺结构跑起来）：
 
 1. 连库（`PingContext`）
-2. **迁移**：按 `store/mysqlstore/ddl/000N_*.sql` 的序号补齐未执行的迁移，记到 `ds_schema_migrations`
-3. **校验**：把迁移里 `CREATE TABLE` 声明的表跟 `information_schema` 实际存在的表对比，缺一张就报错
-4. 从 `ds_config` 读配置 → `ApplySpec(replace)` 热加载
+2. **迁移**：按 `store/<后端>/ddl/000N_*.sql` 的序号补齐未执行的迁移，记到 `ds_schema_migrations`
+3. **校验**：把迁移里 `CREATE TABLE` 声明的表跟实际表清单对比（MySQL 查 `information_schema`，
+   SQLite 查 `sqlite_master`），缺一张就报错
+4. 从版本表读生效配置 → `ApplySpec(replace)` 热加载（MySQL 老库还能回退到 `ds_config` 播种）
 
 之后每次通过 API 改配置（PUT/DELETE），按**实体**写入对应的版本表（含明文凭据）；
 落库失败会明确返回「配置已生效，但保存到数据库失败（重启会丢失）」。
@@ -669,7 +689,7 @@ ds.WithHooks(ds.Hooks{
 |---|---|
 | `ds_source` | 数据源，每个版本一行；`applied=1` 的那行是当前生效配置 |
 | `ds_dataset` | 数据集，每个版本一行；多一列 `source` 用于按数据源筛选 |
-| `ds_config` | 早期「一行存整份配置」，仅作为老库升级的播种来源保留 |
+| `ds_config` | 早期「一行存整份配置」，仅作为老库升级的播种来源保留（**仅 MySQL 版**；SQLite 新库不建这张表） |
 | `ds_schema_migrations` | 已执行的迁移序号，保证迁移幂等 |
 
 ### 版本与回滚语义
