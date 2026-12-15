@@ -203,6 +203,34 @@ ds.StrictParams()
 | 重试 | `ds.MaxRetries(2)` + `ds.RetryBase(300ms)`，429/5xx/网络错误指数退避 |
 | 字段路径 | `ds.Col("uid", ds.String).At("user.id")` |
 
+### NocoBase / qs 风格的接口（`:list` + `k[]` 参数）
+
+NocoBase 的列表接口形如 `GET {base}/api/t_server_logs:list?pageSize=20&sort[]=-createdAt&appends[]=f_server&appends[]=createdBy&page=1&filter=%7B%7D`，
+用普通 HTTP 数据源即可接：`path` 直接写 `t_server_logs:list`（冒号是路径的一部分，原样保留），
+参数靠 `pass_through_query: true` 透传，或写 `query_tpl`。
+
+参数映射规则（`query_tpl` 与透传一致）：
+
+| 传入的参数 | 发出的 query string |
+|---|---|
+| 标量 `page=1` | `page=1` |
+| 数组 `appends: ["f_server","createdBy"]` | 同名重复 key：`appends=a&appends=b`（配合键名 `appends[]` 即 `appends[]=a&appends[]=b`） |
+| 对象 `filter: {}` | JSON 字符串：`filter=%7B%7D` |
+| 模板占位符 `{appends[]}` | 允许 `[]` 后缀，且 `appends[]` 与 `appends` 参数名互相兼容 |
+
+```json
+{
+  "name": "moer-server-logs", "source": "moer", "kind": "http",
+  "method": "GET", "path": "t_server_logs:list", "records_path": "data.data",
+  "query_tpl": "page={page}&pageSize={pageSize}&sort[]=-createdAt&appends[]={appends[]}&filter={filter}",
+  "columns": [{"name": "id", "kind": "int64"}]
+}
+```
+
+`source` 用 `"base_url": "http://xxx203:1333/api"`、`"pass_through_query": true`。
+每页由调用方的 `page` / `pageSize` 参数直接决定，**不要**给这种接口再配 `pager`（HTTP 源的 pager 是
+「引擎替你连续翻页」，`page` 模式会把页码从 1 开始自己递增）。
+
 ## 配置即数据（JSON Spec）
 
 上面所有配置都能表达成 JSON，从 HTTP 请求体 / 数据库 / 配置中心加载，不需要重新编译：

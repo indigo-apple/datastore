@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -117,5 +118,59 @@ func TestDriverMeta(t *testing.T) {
 	}
 	if sp.QPS != 5 || !sp.PassThroughQuery {
 		t.Fatalf("spec 丢了选项: %+v", sp)
+	}
+}
+
+// NocoBase 风格的 :list 接口：路径带 :list 后缀，参数用 k[] 多值 + JSON filter。
+func TestQueryNocoBaseStyle(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/t_server_logs:list" {
+			http.NotFound(w, r)
+			return
+		}
+		gotQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"data":[{"id":1}]}}`))
+	}))
+	defer srv.Close()
+
+	src := httpsrc.New(srv.URL+"/api", httpsrc.PassThroughQuery(true), httpsrc.QPS(1000))
+	defer src.Close()
+
+	d := core.NewDataSet("moer-server-logs")
+	d.Source = "http"
+	d.Kind = core.HTTPQuery
+	d.Method = "GET"
+	d.Path = "t_server_logs:list"
+	d.RecordsPath = "data.data"
+	d.Cols = []core.Column{core.Col("id", core.Int64)}
+	if err := d.Compile(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := src.Query(context.Background(), d, core.Params{
+		"page": 1, "pageSize": 20,
+		"sort[]":    "-createdAt",
+		"appends[]": []string{"f_server", "createdBy"},
+		"filter":    map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	vals, err := url.ParseQuery(gotQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := vals["appends[]"]; len(got) != 2 || got[0] != "f_server" || got[1] != "createdBy" {
+		t.Fatalf("appends[] = %v (raw=%s)", got, gotQuery)
+	}
+	if vals.Get("sort[]") != "-createdAt" {
+		t.Fatalf("sort[] = %q (raw=%s)", vals.Get("sort[]"), gotQuery)
+	}
+	if vals.Get("filter") != "{}" {
+		t.Fatalf("filter = %q (raw=%s)", vals.Get("filter"), gotQuery)
+	}
+	if vals.Get("page") != "1" || vals.Get("pageSize") != "20" {
+		t.Fatalf("page/pageSize 丢失: %s", gotQuery)
 	}
 }

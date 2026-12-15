@@ -93,3 +93,39 @@ func TestQueryTplRender(t *testing.T) {
 	}
 	_ = context.Background()
 }
+
+// NocoBase / qs 风格：数组展开成同名重复 key，对象转 JSON，占位符允许 [] 后缀。
+func TestQueryTplRenderNocoBaseStyle(t *testing.T) {
+	vals, _ := RenderQueryTpl(
+		"page={page}&pageSize={pageSize}&sort[]=-createdAt&appends[]={appends[]}&filter={filter}&ids={ids}",
+		Params{
+			"page": 1, "pageSize": 20,
+			"appends": []string{"f_server", "createdBy"},
+			"filter":  map[string]any{},
+			"ids":     []int64{7, 8},
+		},
+	)
+	if got := vals["appends[]"]; len(got) != 2 || got[0] != "f_server" || got[1] != "createdBy" {
+		t.Fatalf("appends[] = %v", got)
+	}
+	if got := vals.Get("filter"); got != "{}" {
+		t.Fatalf("filter = %q, want {}", got)
+	}
+	if got := vals["ids"]; len(got) != 2 || got[0] != "7" || got[1] != "8" {
+		t.Fatalf("ids = %v", got)
+	}
+	if got := vals.Get("sort[]"); got != "-createdAt" {
+		t.Fatalf("sort[] = %q", got)
+	}
+	if vals.Get("page") != "1" || vals.Get("pageSize") != "20" {
+		t.Fatalf("page/pageSize 未渲染: %v", vals)
+	}
+}
+
+// 缺数组值（空数组）视为没传，整对省略。
+func TestQueryTplRenderEmptyListOmitted(t *testing.T) {
+	vals, _ := RenderQueryTpl("appends[]={appends[]}&page={page}", Params{"appends": []string{}, "page": 1})
+	if _, ok := vals["appends[]"]; ok {
+		t.Fatalf("空数组应省略: %v", vals)
+	}
+}

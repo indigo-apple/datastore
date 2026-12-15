@@ -1,8 +1,10 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -166,7 +168,8 @@ func PagerFromSpec(p PagerSpec) Pager {
 
 // ============================ Query 模板 ============================
 
-var tplNameRe = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+// 占位符名允许带 [] 后缀（如 {appends[]}），以适配 NocoBase / qs 风格的多值参数。
+var tplNameRe = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*(?:\[\])?)\}`)
 
 // QueryTplNames 提取 QueryTpl 中用到的参数名。
 func QueryTplNames(tpl string) []string {
@@ -199,6 +202,11 @@ func ValidateQueryTpl(tpl string) error {
 
 // RenderQueryTpl 渲染 query string 模板。
 // 返回：url 值集合、被模板消费的参数名（无论是否缺值，都不再透传）。
+//
+// 针对 NocoBase / qs 风格的参数做了两点扩展：
+//   - 占位符名允许 [] 后缀，例如 `appends[]={appends[]}`（也兼容引用不带 [] 的参数名）
+//   - 当整个值就是一个占位符时：数组展开成同名重复 key（appends[]=a&appends[]=b），
+//     对象转成 JSON 字符串（filter={}）——这些是 NocoBase 期望的形态
 func RenderQueryTpl(tpl string, p Params) (url.Values, map[string]bool) {
 	vals := url.Values{}
 	consumed := map[string]bool{}
@@ -218,20 +226,94 @@ func RenderQueryTpl(tpl string, p Params) (url.Values, map[string]bool) {
 		present := true
 		for _, m := range names {
 			consumed[m[1]] = true
-			if v, ok := p[m[1]]; !ok || v == nil || fmt.Sprint(v) == "" {
+			if t := strings.TrimSuffix(m[1], "[]"); t != m[1] {
+				consumed[t] = true
+			}
+			v, ok := lookupParam(p, m[1])
+			if !ok || v == nil || isEmptyParam(v) {
 				present = false
 			}
 		}
 		if !present {
 			continue // 任一占位符缺值 → 整个键值对省略
 		}
+		// 值就是一个占位符：数组展开为重复 key，对象转 JSON
+		if len(names) == 1 && val == "{"+names[0][1]+"}" {
+			v, _ := lookupParam(p, names[0][1])
+			for _, s := range QueryStrings(v) {
+				vals.Add(key, s)
+			}
+			continue
+		}
 		val = tplNameRe.ReplaceAllStringFunc(val, func(s string) string {
 			name := s[1 : len(s)-1]
-			return ValueString(p[name]) // 不在这里编码：统一交给 url.Values.Encode()
+			v, _ := lookupParam(p, name)
+			return QueryValueString(v) // 不在这里编码：统一交给 url.Values.Encode()
 		})
 		vals.Add(key, val)
 	}
 	return vals, consumed
+}
+
+// lookupParam 查参数：先精确匹配，再兼容 `name[]` 与 `name` 互相回退。
+func lookupParam(p Params, name string) (any, bool) {
+	if v, ok := p[name]; ok {
+		return v, true
+	}
+	if t := strings.TrimSuffix(name, "[]"); t != name {
+		if v, ok := p[t]; ok {
+			return v, true
+		}
+	} else if v, ok := p[name+"[]"]; ok {
+		return v, true
+	}
+	return nil, false
+}
+
+// isEmptyParam 判断参数是否视为「没传」：nil、空串、空数组。空对象（{}）保留（如 filter）。
+func isEmptyParam(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case string:
+		return x == ""
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+		return rv.Len() == 0
+	}
+	return false
+}
+
+// QueryStrings 把参数值转成 query string 里的若干个值：
+//   - 数组 → 逐个元素（同名重复 key，配合 k[] 风格）
+//   - 对象 / map → JSON 字符串（如 filter={}）
+//   - 其余 → 单个字符串
+func QueryStrings(v any) []string {
+	if vals, ok := asList(v); ok {
+		out := make([]string, 0, len(vals))
+		for _, it := range vals {
+			out = append(out, QueryValueString(it))
+		}
+		return out
+	}
+	return []string{QueryValueString(v)}
+}
+
+// QueryValueString 把单个参数值格式化为 query string 里的文本；对象一律 JSON 编码。
+func QueryValueString(v any) string {
+	if v == nil {
+		return ""
+	}
+	if _, ok := v.(fmt.Stringer); !ok {
+		switch reflect.ValueOf(v).Kind() {
+		case reflect.Map, reflect.Struct:
+			if b, err := json.Marshal(v); err == nil {
+				return string(b)
+			}
+		}
+	}
+	return ValueString(v)
 }
 
 // RenderPathTpl 渲染 path 中的 {name}（缺失则报错）。

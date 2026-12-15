@@ -341,7 +341,11 @@ func (s *Source) buildURL(d *core.DataSet, p core.Params, cursor string, offset,
 			if v == nil || consumed[k] || d.Pager.IsKey(k) {
 				continue
 			}
-			q.Set(k, core.ValueString(v))
+			// 数组 → 同名重复 key（appends[]=a&appends[]=b）；对象 → JSON 字符串（filter={}）
+			q.Del(k)
+			for _, sv := range core.QueryStrings(v) {
+				q.Add(k, sv)
+			}
 		}
 	}
 
