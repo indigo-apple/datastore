@@ -298,6 +298,9 @@ func (n *NestSpec) Nest(src Cursor) Cursor {
 	return &nestCursor{src: src, spec: n}
 }
 
+// Meta 透传内层游标的响应级元信息。
+func (c *nestCursor) Meta() map[string]any { return MetaOf(c.src) }
+
 type nestCursor struct {
 	src    Cursor
 	spec   *NestSpec

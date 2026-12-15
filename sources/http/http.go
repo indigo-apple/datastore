@@ -222,6 +222,7 @@ func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (cor
 		offset int
 		page   = 1
 		out    [][]any
+		meta   map[string]any
 	)
 	seen := map[string]bool{}
 	maxPages := d.Pager.MaxPageCount()
@@ -242,6 +243,11 @@ func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (cor
 		recs, err := recordsOf(root, d.RecordsPath, d.Name)
 		if err != nil {
 			return nil, err
+		}
+		if len(d.MetaPaths) > 0 {
+			if m := extractMeta(root, d.MetaPaths); len(m) > 0 {
+				meta = m
+			}
 		}
 
 		for _, rec := range recs {
@@ -298,9 +304,42 @@ func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (cor
 	}
 
 	if out == nil {
-		return core.NewEmptyCursor(d.Cols), nil
+		return core.NewMetaCursor(core.NewEmptyCursor(d.Cols), meta), nil
 	}
-	return core.NewSliceCursor(d.Cols, out), nil
+	return core.NewMetaCursor(core.NewSliceCursor(d.Cols, out), meta), nil
+}
+
+// extractMeta 按 meta_paths 从响应根（不是记录）提取元信息，合并进查询响应的 data。
+// 已知字段按类型归一化（total/total_pages/page/page_size 转 int64、has_more 转 bool），
+// 其它键原样返回；有 total + page_size 但没给 total_pages 时自动算出来。
+func extractMeta(root any, paths map[string]string) map[string]any {
+	out := make(map[string]any, len(paths)+1)
+	for k, path := range paths {
+		v := getPath(root, path)
+		if v == nil {
+			continue
+		}
+		switch k {
+		case "total", "total_pages", "page", "page_size":
+			if n, err := core.Convert(v, core.Int64); err == nil {
+				out[k] = n
+			}
+		case "has_more":
+			if b, err := core.Convert(v, core.Bool); err == nil {
+				out[k] = b
+			}
+		default:
+			out[k] = v
+		}
+	}
+	if _, has := out["total_pages"]; !has {
+		t, ok1 := out["total"].(int64)
+		ps, ok2 := out["page_size"].(int64)
+		if ok1 && ok2 && ps > 0 {
+			out["total_pages"] = (t + ps - 1) / ps
+		}
+	}
+	return out
 }
 
 func (s *Source) buildURL(d *core.DataSet, p core.Params, cursor string, offset, page, limit int) (string, error) {

@@ -44,6 +44,8 @@ type DataSet struct {
 	Path        string
 	QueryTpl    string
 	RecordsPath string
+	// MetaPaths 从响应根提取响应级元信息（total/page/...）合并进查询响应 data。
+	MetaPaths map[string]string
 
 	Cols     []Column
 	colNames []string
@@ -129,6 +131,11 @@ func (d *DataSet) Compile() error {
 	case HTTPQuery:
 		if d.Path == "" {
 			return fmt.Errorf("%w: DataSet %q HTTP path 为空", ErrConfig, d.Name)
+		}
+		for k := range d.MetaPaths {
+			if k == "rows" || k == "truncated" {
+				return fmt.Errorf("%w: DataSet %q meta_paths 不能使用保留字段 %q", ErrConfig, d.Name, k)
+			}
 		}
 		if d.QueryTpl != "" {
 			if err := ValidateQueryTpl(d.QueryTpl); err != nil {
@@ -394,6 +401,12 @@ func (d *DataSet) Spec() DataSetSpec {
 		out.Path = d.Path
 		out.QueryTpl = d.QueryTpl
 		out.RecordsPath = d.RecordsPath
+		if len(d.MetaPaths) > 0 {
+			out.MetaPaths = make(map[string]string, len(d.MetaPaths))
+			for k, v := range d.MetaPaths {
+				out.MetaPaths[k] = v
+			}
+		}
 		out.Pager = d.Pager.Spec()
 	}
 	for _, c := range d.Cols {

@@ -184,6 +184,9 @@ func optionsFromSpec(d DataSetSpec) ([]DataSetOption, error) {
 		if d.RecordsPath != "" {
 			eopts = append(eopts, RecordsPath(d.RecordsPath))
 		}
+		if len(d.MetaPaths) > 0 {
+			eopts = append(eopts, MetaPaths(d.MetaPaths))
+		}
 		opts = append(opts, Endpoint(d.Source, method, d.Path, eopts...))
 		if d.Pager != nil {
 			opts = append(opts, Pagination(core.PagerFromSpec(*d.Pager)))

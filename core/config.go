@@ -117,11 +117,15 @@ type DataSetSpec struct {
 	StrictParams  bool              `json:"strict_params,omitempty"`
 
 	// HTTP
-	Method      string     `json:"method,omitempty"`
-	Path        string     `json:"path,omitempty"`
-	QueryTpl    string     `json:"query_tpl,omitempty"`
-	RecordsPath string     `json:"records_path,omitempty"`
-	Pager       *PagerSpec `json:"pager,omitempty"`
+	Method      string `json:"method,omitempty"`
+	Path        string `json:"path,omitempty"`
+	QueryTpl    string `json:"query_tpl,omitempty"`
+	RecordsPath string `json:"records_path,omitempty"`
+	// MetaPaths 从响应根（不是记录）提取响应级元信息，合并进查询响应的 data。
+	// 例：{"total":"data.meta.count","total_pages":"data.meta.totalPage",
+	//      "page":"data.meta.page","page_size":"data.meta.pageSize"}
+	MetaPaths map[string]string `json:"meta_paths,omitempty"`
+	Pager     *PagerSpec        `json:"pager,omitempty"`
 
 	// 通用
 	Columns []ColumnSpec `json:"columns"`

@@ -164,6 +164,39 @@ func (c *emptyCursor) Columns() []string { return c.names }
 func (c *emptyCursor) Close() error      { return nil }
 func (c *emptyCursor) Scan(any) error    { return errors.New("datastore: 没有数据") }
 
+// ============================ 元信息游标 ============================
+
+// MetaCursor 在游标上附带响应级元信息（如 HTTP 响应根里的 total / page）。
+// 与分页信息不同：它不参与游标行为，只是把驱动读到的元信息带给上层。
+type MetaCursor interface {
+	Cursor
+	Meta() map[string]any
+}
+
+// metaCursor 是 MetaCursor 的通用包装。
+type metaCursor struct {
+	Cursor
+	meta map[string]any
+}
+
+// NewMetaCursor 给游标附上响应级元信息。
+func NewMetaCursor(src Cursor, meta map[string]any) Cursor {
+	if len(meta) == 0 {
+		return src
+	}
+	return &metaCursor{Cursor: src, meta: meta}
+}
+
+func (c *metaCursor) Meta() map[string]any { return c.meta }
+
+// MetaOf 取游标上的元信息（没有则返回 nil）。上层包装游标时应继续转发。
+func MetaOf(c Cursor) map[string]any {
+	if mc, ok := c.(interface{ Meta() map[string]any }); ok {
+		return mc.Meta()
+	}
+	return nil
+}
+
 // ============================ 分页游标 ============================
 
 // PagedCursor 是带分页信息的游标。
@@ -202,6 +235,9 @@ func (c *pagedCursor) Next() bool {
 	c.rows++
 	return true
 }
+
+// Meta 透传内层游标的响应级元信息。
+func (c *pagedCursor) Meta() map[string]any { return MetaOf(c.Cursor) }
 
 func (c *pagedCursor) Total() (int64, bool) { return c.total, c.hasTotal }
 func (c *pagedCursor) Paging() (int, int)   { return c.limit, c.offset }

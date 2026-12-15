@@ -463,6 +463,11 @@ func (c *observedCursor) Next() bool {
 	return false
 }
 
+// Meta 透传内层游标的响应级元信息（HTTP 源的 total/page 等）。
+func (c *observedCursor) Meta() map[string]any {
+	return core.MetaOf(c.Cursor)
+}
+
 // Total / Paging / HasMore 透传内部分页游标；未声明 paging 时 Total 返回 false。
 func (c *observedCursor) Total() (int64, bool) {
 	if pc, ok := c.Cursor.(core.PagedCursor); ok {

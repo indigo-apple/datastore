@@ -144,6 +144,14 @@ func (h *handler) testDataSet(w http.ResponseWriter, r *http.Request) {
 		"truncated": truncated,
 	}
 	pagingFields(out, cur)
+	if mc, ok := cur.(interface{ Meta() map[string]any }); ok {
+		for k, v := range mc.Meta() {
+			if k == "rows" || k == "truncated" {
+				continue
+			}
+			out[k] = v
+		}
+	}
 	if err := cur.Err(); err != nil {
 		// 已经拿到的行照旧返回，方便对着结果定位是哪一步出错。
 		out["ok"] = false

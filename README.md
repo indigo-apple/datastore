@@ -202,6 +202,18 @@ ds.StrictParams()
 | 限流 | `ds.QPS(10)` 令牌桶 |
 | 重试 | `ds.MaxRetries(2)` + `ds.RetryBase(300ms)`，429/5xx/网络错误指数退避 |
 | 字段路径 | `ds.Col("uid", ds.String).At("user.id")` |
+| 响应元信息 | `ds.MetaPaths(map[string]string{"total":"data.meta.count"})`：从响应根取 total/page 等并并入返回的 `data` |
+
+`meta_paths` 用于取**记录数组之外**的响应级信息（如 NocoBase 的 `{"data":{"data":[...],"meta":{"count":23}}}`）：
+
+```json
+"records_path": "data.data",
+"meta_paths": {"total": "data.meta.count", "page": "data.meta.page", "page_size": "data.meta.pageSize", "total_pages": "data.meta.totalPage"}
+```
+
+键支持 `total` / `page` / `page_size` / `total_pages`（会转成整数）与 `has_more`（转成布尔），其它键原样并入；
+只配了 `total` + `page_size` 时会自动算出 `total_pages`。这些值会出现在查询响应的 `data` 里，不再需要靠列定义去取
+（列定义只能取「每条记录里」的字段）。
 
 ### NocoBase / qs 风格的接口（`:list` + `k[]` 参数）
 
