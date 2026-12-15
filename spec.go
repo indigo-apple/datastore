@@ -185,6 +185,9 @@ func optionsFromSpec(d DataSetSpec) ([]DataSetOption, error) {
 			eopts = append(eopts, RecordsPath(d.RecordsPath))
 		}
 		// response_fields 为正式名；meta_paths 是旧名，合并兼容（正式名优先）
+		if d.RawResponse {
+			eopts = append(eopts, RawResponse())
+		}
 		if len(d.ResponseFields) > 0 || len(d.MetaPaths) > 0 {
 			rf := make(map[string]string, len(d.ResponseFields)+len(d.MetaPaths))
 			for k, v := range d.MetaPaths {

@@ -99,6 +99,27 @@ func (c *sqlCursor) Close() error {
 	return c.rows.Close()
 }
 
+// ============================ 透传响应游标 ============================
+
+// rawCursor 表示结果不是行集，而是一整份上游响应体（HTTP 透传模式）。
+// Raw() 返回解析后的 JSON（对象 / 数组）。
+type rawCursor struct {
+	value any
+}
+
+// NewRawCursor 构造透传响应游标。
+func NewRawCursor(v any) Cursor { return &rawCursor{value: v} }
+
+func (c *rawCursor) Next() bool        { return false }
+func (c *rawCursor) Row() Row          { return nil }
+func (c *rawCursor) Err() error        { return nil }
+func (c *rawCursor) Close() error      { return nil }
+func (c *rawCursor) Columns() []string { return nil }
+func (c *rawCursor) Scan(any) error {
+	return errors.New("datastore: 这是透传响应（raw_response），没有行可 Scan，请直接读 Raw()")
+}
+func (c *rawCursor) Raw() (any, bool) { return c.value, true }
+
 // ============================ 内存游标（HTTP 聚合后） ============================
 
 type sliceCursor struct {

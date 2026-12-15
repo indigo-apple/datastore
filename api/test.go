@@ -127,6 +127,14 @@ func (h *handler) testDataSet(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cur.Close()
 
+	// HTTP 透传响应（raw_response）：直接返回整份上游 JSON
+	if rc, ok := cur.(interface{ Raw() (any, bool) }); ok {
+		if v, isRaw := rc.Raw(); isRaw {
+			writeOK(w, http.StatusOK, map[string]any{"ok": true, "raw": v})
+			return
+		}
+	}
+
 	rows := make([]ds.Row, 0, limit)
 	truncated := false
 	for cur.Next() {

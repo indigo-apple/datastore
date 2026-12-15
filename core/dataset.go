@@ -46,6 +46,8 @@ type DataSet struct {
 	RecordsPath string
 	// ResponseFields 从响应根（记录数组之外）提取任意字段，合并进查询响应 data。
 	ResponseFields map[string]string
+	// RawResponse 为 true 时查询返回整份上游 JSON（透传模式），不按 records_path 打散成行。
+	RawResponse bool
 
 	Cols     []Column
 	colNames []string
@@ -85,7 +87,8 @@ func (d *DataSet) Compile() error {
 	if d.Source == "" {
 		return fmt.Errorf("%w: DataSet %q 未指定 source", ErrConfig, d.Name)
 	}
-	if len(d.Cols) == 0 {
+	// 透传响应模式不需要列（结果就是整份上游 JSON）
+	if len(d.Cols) == 0 && !(d.Kind == HTTPQuery && d.RawResponse) {
 		return fmt.Errorf("%w: DataSet %q 必须声明 Columns", ErrConfig, d.Name)
 	}
 	seen := make(map[string]bool, len(d.Cols))
@@ -136,6 +139,9 @@ func (d *DataSet) Compile() error {
 			if k == "rows" || k == "truncated" {
 				return fmt.Errorf("%w: DataSet %q response_fields 不能使用保留字段 %q", ErrConfig, d.Name, k)
 			}
+		}
+		if d.RawResponse && d.Nest != nil {
+			return fmt.Errorf("%w: DataSet %q raw_response 透传模式不能同时声明 nest", ErrConfig, d.Name)
 		}
 		if d.QueryTpl != "" {
 			if err := ValidateQueryTpl(d.QueryTpl); err != nil {
@@ -401,6 +407,7 @@ func (d *DataSet) Spec() DataSetSpec {
 		out.Path = d.Path
 		out.QueryTpl = d.QueryTpl
 		out.RecordsPath = d.RecordsPath
+		out.RawResponse = d.RawResponse
 		if len(d.ResponseFields) > 0 {
 			out.ResponseFields = make(map[string]string, len(d.ResponseFields))
 			for k, v := range d.ResponseFields {

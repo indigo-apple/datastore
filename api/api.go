@@ -899,6 +899,14 @@ func (h *handler) runQuery(w http.ResponseWriter, r *http.Request, name string, 
 	}
 	defer cur.Close()
 
+	// HTTP 透传响应（raw_response）：直接把整份上游 JSON 作为 data 返回
+	if rc, ok := cur.(interface{ Raw() (any, bool) }); ok {
+		if v, isRaw := rc.Raw(); isRaw {
+			writeOK(w, http.StatusOK, v)
+			return
+		}
+	}
+
 	rows := make([]ds.Row, 0, 64)
 	truncated := false
 	for cur.Next() {

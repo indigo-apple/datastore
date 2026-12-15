@@ -129,7 +129,10 @@ type DataSetSpec struct {
 	ResponseFields map[string]string `json:"response_fields,omitempty"`
 	// MetaPaths 是 ResponseFields 的旧名（兼容保留，两者同时出现时 ResponseFields 优先）。
 	MetaPaths map[string]string `json:"meta_paths,omitempty"`
-	Pager     *PagerSpec        `json:"pager,omitempty"`
+	// RawResponse 为 true 时「透传响应」：不打散记录，直接把上游 JSON 响应体作为查询结果的 data 返回。
+	// 此时不需要 columns / records_path，参数仍按 query_tpl / pass_through 透传。
+	RawResponse bool       `json:"raw_response,omitempty"`
+	Pager       *PagerSpec `json:"pager,omitempty"`
 
 	// 通用
 	Columns []ColumnSpec `json:"columns"`
@@ -293,7 +296,11 @@ func (d DataSetSpec) Validate() error {
 		return ErrfWrap(ErrConfig, "spec", d.Name, "", "dataset 缺少 source")
 	}
 	if len(d.Columns) == 0 {
-		return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "dataset 必须声明 columns")
+		// raw_response 透传模式直接返回上游 JSON，不需要列定义
+		kind, _ := d.QueryKind()
+		if !(kind == HTTPQuery && d.RawResponse) {
+			return ErrfWrap(ErrConfig, "spec", d.Name, d.Source, "dataset 必须声明 columns")
+		}
 	}
 	colSeen := map[string]bool{}
 	for i, c := range d.Columns {

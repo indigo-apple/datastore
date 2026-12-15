@@ -58,6 +58,12 @@ func ResponseFields(m map[string]string) EndpointOption {
 	}
 }
 
+// RawResponse 开启「透传响应」：HTTP 查询直接把上游 JSON 响应体作为结果的 data 返回，
+// 不按 records_path 打散成行、不需要 columns。参数照常走 query_tpl / pass_through_query。
+func RawResponse() EndpointOption {
+	return func(d *core.DataSet) error { d.RawResponse = true; return nil }
+}
+
 // MetaPaths 是 ResponseFields 的旧名，保留兼容。
 //
 // Deprecated: 用 ResponseFields。

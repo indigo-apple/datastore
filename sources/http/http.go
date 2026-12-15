@@ -216,6 +216,10 @@ func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (cor
 		return nil, err
 	}
 
+	if d.RawResponse {
+		return s.queryRaw(ctx, d, eff)
+	}
+
 	limit := d.Pager.LimitOf(eff)
 	var (
 		cursor string
@@ -340,6 +344,27 @@ func extractResponseFields(root any, paths map[string]string) map[string]any {
 		}
 	}
 	return out
+}
+
+// queryRaw 透传模式：按 query_tpl / pass_through 拼好 URL 打一次请求，
+// 直接把上游 JSON 响应体（对象或数组）返回，不解析记录数组、不翻页、不套 columns。
+func (s *Source) queryRaw(ctx context.Context, d *core.DataSet, eff core.Params) (core.Cursor, error) {
+	// 透传模式下不让 pager 改写 page/limit：页面/页大小由调用方参数原样透传
+	noPager := *d
+	noPager.Pager = core.Pager{}
+	u, err := s.buildURL(&noPager, eff, "", 0, 1, 0)
+	if err != nil {
+		return nil, err
+	}
+	body, err := s.do(ctx, u, d)
+	if err != nil {
+		return nil, err
+	}
+	root, err := decodeJSON(body)
+	if err != nil {
+		return nil, core.ErrfWrap(core.ErrSchemaMismatch, "query", d.Name, "http", "响应不是合法 JSON: %v", err)
+	}
+	return core.NewRawCursor(root), nil
 }
 
 func (s *Source) buildURL(d *core.DataSet, p core.Params, cursor string, offset, page, limit int) (string, error) {

@@ -203,6 +203,7 @@ ds.StrictParams()
 | 重试 | `ds.MaxRetries(2)` + `ds.RetryBase(300ms)`，429/5xx/网络错误指数退避 |
 | 字段路径 | `ds.Col("uid", ds.String).At("user.id")` |
 | 响应字段 | `ds.ResponseFields(map[string]string{"total":"data.meta.count"})`：从响应根（记录数组之外）取任意字段并入返回的 `data` |
+| 透传响应 | `ds.RawResponse()`：不解析记录，直接把上游 JSON 响应体作为查询结果的 `data` 返回（不需 columns / records_path） |
 
 ### HTTP 响应有多个顶层字段：`records_path` + `response_fields`
 
@@ -231,6 +232,29 @@ NocoBase 的 `{"data":{"data":[...],"meta":{"count":23}}}`）。三类配置各�
 - 这些字段出现在查询响应的 `data` 顶层（与 `rows` 平级）。**列定义取不到它们**——列只能取「每条记录里」的字段；
 - 响应里有多个数组时：选一个当 `records_path`（成为 `rows`），其它数组用 `response_fields` 整块取回（如 `"extra": "data.extra_items"`）；
 - 旧名 `meta_paths` 仍兼容（两者同时出现时 `response_fields` 优先）。
+
+### 透传模式 `raw_response`（不解析，直接返回上游 JSON）
+
+不想逐个字段声明列、只想把上游接口原样代理出去时用：
+
+```json
+{
+  "name": "moer-server-logs", "source": "moer", "kind": "http",
+  "method": "GET", "path": "t_server_logs:list",
+  "query_tpl": "pageSize={pageSize}&sort[]={sort}&appends[]={appends}&page={page}&filter={filter}",
+  "raw_response": true
+}
+```
+
+- 不需要 `columns`、`records_path`、`response_fields`（都不生效），也不做 pager 翻页；
+- 参数照常走 `query_tpl` / `pass_through_query` 透传（数组 → 重复 key，对象 → JSON）；
+- 查询响应的 `data` 就是上游 JSON 原文（不再有 `rows` / `truncated` 包装）：
+
+```json
+{"code": 0, "message": "ok", "data": {"data": [...], "meta": {"count": 23}}}
+```
+
+用这个模式时，过滤、分页、取 meta 都交给调用方（或上层系统）自己处理。
 
 ### NocoBase / qs 风格的接口（`:list` + `k[]` 参数）
 

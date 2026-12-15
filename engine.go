@@ -463,6 +463,14 @@ func (c *observedCursor) Next() bool {
 	return false
 }
 
+// Raw 透传内层游标的整份响应体；非透传响应返回 (nil, false)。
+func (c *observedCursor) Raw() (any, bool) {
+	if rc, ok := c.Cursor.(interface{ Raw() (any, bool) }); ok {
+		return rc.Raw()
+	}
+	return nil, false
+}
+
 // Meta 透传内层游标的响应级元信息（HTTP 源的 total/page 等）。
 func (c *observedCursor) Meta() map[string]any {
 	return core.MetaOf(c.Cursor)
