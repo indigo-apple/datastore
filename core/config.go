@@ -121,9 +121,13 @@ type DataSetSpec struct {
 	Path        string `json:"path,omitempty"`
 	QueryTpl    string `json:"query_tpl,omitempty"`
 	RecordsPath string `json:"records_path,omitempty"`
-	// MetaPaths 从响应根（不是记录）提取响应级元信息，合并进查询响应的 data。
-	// 例：{"total":"data.meta.count","total_pages":"data.meta.totalPage",
-	//      "page":"data.meta.page","page_size":"data.meta.pageSize"}
+	// ResponseFields 从响应根（不是记录数组里的每条记录）提取字段，合并进查询响应的 data。
+	// 通用：任意 key → 从响应根起算的 JSON 路径。例：
+	//   {"total":"data.meta.count","page":"data.meta.page","page_size":"data.meta.pageSize",
+	//    "total_pages":"data.meta.totalPage","facets":"data.meta.facets"}
+	// total/page/page_size/total_pages 会转成 int64，has_more 转成 bool，其余原样返回。
+	ResponseFields map[string]string `json:"response_fields,omitempty"`
+	// MetaPaths 是 ResponseFields 的旧名（兼容保留，两者同时出现时 ResponseFields 优先）。
 	MetaPaths map[string]string `json:"meta_paths,omitempty"`
 	Pager     *PagerSpec        `json:"pager,omitempty"`
 

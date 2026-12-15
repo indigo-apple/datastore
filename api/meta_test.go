@@ -36,7 +36,7 @@ func TestHTTPMetaPaths(t *testing.T) {
 	if code, out := c.do("PUT", "/datasets", `{
 		"name":"logs","source":"web","kind":"http","method":"GET","path":"t_server_logs:list",
 		"records_path":"data.data",
-		"meta_paths":{"total":"data.meta.count","page":"data.meta.page","page_size":"data.meta.pageSize","total_pages":"data.meta.totalPage"},
+		"response_fields":{"total":"data.meta.count","page":"data.meta.page","page_size":"data.meta.pageSize","total_pages":"data.meta.totalPage","meta_obj":"data.meta"},
 		"columns":[{"name":"id","kind":"int64"}]}`); code != http.StatusOK {
 		t.Fatalf("PUT /datasets = %d %v", code, out)
 	}
@@ -54,8 +54,13 @@ func TestHTTPMetaPaths(t *testing.T) {
 	if rows, _ := out["rows"].([]any); len(rows) != 1 {
 		t.Fatalf("rows = %v", out["rows"])
 	}
+	// 自定义键：整块对象原样返回
+	mo, ok := out["meta_obj"].(map[string]any)
+	if !ok || mo["totalPage"] != float64(12) {
+		t.Fatalf("meta_obj = %v", out["meta_obj"])
+	}
 
-	// total + page_size 有、total_pages 没配 → 自动算
+	// 旧名 meta_paths 仍兼容；且 total + page_size 有、total_pages 没配 → 自动算
 	if code, out := c.do("PUT", "/datasets", `{
 		"name":"logs2","source":"web","kind":"http","method":"GET","path":"t_server_logs:list",
 		"records_path":"data.data",

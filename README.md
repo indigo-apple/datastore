@@ -202,18 +202,35 @@ ds.StrictParams()
 | 限流 | `ds.QPS(10)` 令牌桶 |
 | 重试 | `ds.MaxRetries(2)` + `ds.RetryBase(300ms)`，429/5xx/网络错误指数退避 |
 | 字段路径 | `ds.Col("uid", ds.String).At("user.id")` |
-| 响应元信息 | `ds.MetaPaths(map[string]string{"total":"data.meta.count"})`：从响应根取 total/page 等并并入返回的 `data` |
+| 响应字段 | `ds.ResponseFields(map[string]string{"total":"data.meta.count"})`：从响应根（记录数组之外）取任意字段并入返回的 `data` |
 
-`meta_paths` 用于取**记录数组之外**的响应级信息（如 NocoBase 的 `{"data":{"data":[...],"meta":{"count":23}}}`）：
+### HTTP 响应有多个顶层字段：`records_path` + `response_fields`
+
+HTTP 响应里常有「记录数组 + 其它字段」并存（如 `{"data":[...], "total":123, "facets":{...}}` 或
+NocoBase 的 `{"data":{"data":[...],"meta":{"count":23}}}`）。三类配置各管一块：
+
+| 响应里的东西 | 配置 |
+|---|---|
+| 记录数组（哪一个是「行」） | `records_path`，如 `data.data` / `data` |
+| 每条记录里的字段 | `columns`（`name` + `kind` + 可选 `path`） |
+| 记录数组之外的任意顶层字段 | `response_fields`：`{"输出键": "从响应根起算的 JSON 路径"}` |
 
 ```json
 "records_path": "data.data",
-"meta_paths": {"total": "data.meta.count", "page": "data.meta.page", "page_size": "data.meta.pageSize", "total_pages": "data.meta.totalPage"}
+"response_fields": {
+  "total": "data.meta.count",
+  "page": "data.meta.page",
+  "page_size": "data.meta.pageSize",
+  "total_pages": "data.meta.totalPage",
+  "facets": "data.meta.facets"
+}
 ```
 
-键支持 `total` / `page` / `page_size` / `total_pages`（会转成整数）与 `has_more`（转成布尔），其它键原样并入；
-只配了 `total` + `page_size` 时会自动算出 `total_pages`。这些值会出现在查询响应的 `data` 里，不再需要靠列定义去取
-（列定义只能取「每条记录里」的字段）。
+- 键名随你起：`total` / `page` / `page_size` / `total_pages` 会转成整数，`has_more` 转成布尔，其余原样并入（标量、对象、数组都行）；
+- 只配了 `total` + `page_size` 时会自动算出 `total_pages`；
+- 这些字段出现在查询响应的 `data` 顶层（与 `rows` 平级）。**列定义取不到它们**——列只能取「每条记录里」的字段；
+- 响应里有多个数组时：选一个当 `records_path`（成为 `rows`），其它数组用 `response_fields` 整块取回（如 `"extra": "data.extra_items"`）；
+- 旧名 `meta_paths` 仍兼容（两者同时出现时 `response_fields` 优先）。
 
 ### NocoBase / qs 风格的接口（`:list` + `k[]` 参数）
 

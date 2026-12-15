@@ -44,8 +44,8 @@ type DataSet struct {
 	Path        string
 	QueryTpl    string
 	RecordsPath string
-	// MetaPaths 从响应根提取响应级元信息（total/page/...）合并进查询响应 data。
-	MetaPaths map[string]string
+	// ResponseFields 从响应根（记录数组之外）提取任意字段，合并进查询响应 data。
+	ResponseFields map[string]string
 
 	Cols     []Column
 	colNames []string
@@ -132,9 +132,9 @@ func (d *DataSet) Compile() error {
 		if d.Path == "" {
 			return fmt.Errorf("%w: DataSet %q HTTP path 为空", ErrConfig, d.Name)
 		}
-		for k := range d.MetaPaths {
+		for k := range d.ResponseFields {
 			if k == "rows" || k == "truncated" {
-				return fmt.Errorf("%w: DataSet %q meta_paths 不能使用保留字段 %q", ErrConfig, d.Name, k)
+				return fmt.Errorf("%w: DataSet %q response_fields 不能使用保留字段 %q", ErrConfig, d.Name, k)
 			}
 		}
 		if d.QueryTpl != "" {
@@ -401,10 +401,10 @@ func (d *DataSet) Spec() DataSetSpec {
 		out.Path = d.Path
 		out.QueryTpl = d.QueryTpl
 		out.RecordsPath = d.RecordsPath
-		if len(d.MetaPaths) > 0 {
-			out.MetaPaths = make(map[string]string, len(d.MetaPaths))
-			for k, v := range d.MetaPaths {
-				out.MetaPaths[k] = v
+		if len(d.ResponseFields) > 0 {
+			out.ResponseFields = make(map[string]string, len(d.ResponseFields))
+			for k, v := range d.ResponseFields {
+				out.ResponseFields[k] = v
 			}
 		}
 		out.Pager = d.Pager.Spec()

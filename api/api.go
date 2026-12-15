@@ -917,7 +917,7 @@ func (h *handler) runQuery(w http.ResponseWriter, r *http.Request, name string, 
 		"truncated": truncated,
 	}
 	pagingFields(data, cur)
-	// HTTP 源可以声明 meta_paths 从响应根提取 total/page 等元信息，这里并进 data。
+	// HTTP 源可以声明 response_fields 从响应根提取字段（total/page/任意字段），这里并进 data。
 	if mc, ok := cur.(interface{ Meta() map[string]any }); ok {
 		for k, v := range mc.Meta() {
 			if k == "rows" || k == "truncated" {

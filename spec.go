@@ -184,8 +184,16 @@ func optionsFromSpec(d DataSetSpec) ([]DataSetOption, error) {
 		if d.RecordsPath != "" {
 			eopts = append(eopts, RecordsPath(d.RecordsPath))
 		}
-		if len(d.MetaPaths) > 0 {
-			eopts = append(eopts, MetaPaths(d.MetaPaths))
+		// response_fields 为正式名；meta_paths 是旧名，合并兼容（正式名优先）
+		if len(d.ResponseFields) > 0 || len(d.MetaPaths) > 0 {
+			rf := make(map[string]string, len(d.ResponseFields)+len(d.MetaPaths))
+			for k, v := range d.MetaPaths {
+				rf[k] = v
+			}
+			for k, v := range d.ResponseFields {
+				rf[k] = v
+			}
+			eopts = append(eopts, ResponseFields(rf))
 		}
 		opts = append(opts, Endpoint(d.Source, method, d.Path, eopts...))
 		if d.Pager != nil {

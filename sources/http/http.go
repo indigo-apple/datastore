@@ -244,8 +244,8 @@ func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (cor
 		if err != nil {
 			return nil, err
 		}
-		if len(d.MetaPaths) > 0 {
-			if m := extractMeta(root, d.MetaPaths); len(m) > 0 {
+		if len(d.ResponseFields) > 0 {
+			if m := extractResponseFields(root, d.ResponseFields); len(m) > 0 {
 				meta = m
 			}
 		}
@@ -309,10 +309,10 @@ func (s *Source) Query(ctx context.Context, d *core.DataSet, p core.Params) (cor
 	return core.NewMetaCursor(core.NewSliceCursor(d.Cols, out), meta), nil
 }
 
-// extractMeta 按 meta_paths 从响应根（不是记录）提取元信息，合并进查询响应的 data。
-// 已知字段按类型归一化（total/total_pages/page/page_size 转 int64、has_more 转 bool），
-// 其它键原样返回；有 total + page_size 但没给 total_pages 时自动算出来。
-func extractMeta(root any, paths map[string]string) map[string]any {
+// extractResponseFields 按 response_fields 从响应根（不是记录）提取字段，合并进查询响应的 data。
+// 已知分页字段按类型归一化（total/total_pages/page/page_size 转 int64、has_more 转 bool），
+// 其它键原样返回（对象 / 数组 / 标量都行）；有 total + page_size 但没给 total_pages 时自动算出来。
+func extractResponseFields(root any, paths map[string]string) map[string]any {
 	out := make(map[string]any, len(paths)+1)
 	for k, path := range paths {
 		v := getPath(root, path)

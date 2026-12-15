@@ -43,20 +43,25 @@ func RecordsPath(path string) EndpointOption {
 	return func(d *core.DataSet) error { d.RecordsPath = path; return nil }
 }
 
-// MetaPaths 从响应根提取响应级元信息合并进查询响应的 data。
+// ResponseFields 从响应根（记录数组之外）提取字段合并进查询响应的 data。
 // 例：map[string]string{"total": "data.meta.count", "total_pages": "data.meta.totalPage"}。
-func MetaPaths(m map[string]string) EndpointOption {
+func ResponseFields(m map[string]string) EndpointOption {
 	return func(d *core.DataSet) error {
 		if len(m) == 0 {
 			return nil
 		}
-		d.MetaPaths = make(map[string]string, len(m))
+		d.ResponseFields = make(map[string]string, len(m))
 		for k, v := range m {
-			d.MetaPaths[k] = v
+			d.ResponseFields[k] = v
 		}
 		return nil
 	}
 }
+
+// MetaPaths 是 ResponseFields 的旧名，保留兼容。
+//
+// Deprecated: 用 ResponseFields。
+func MetaPaths(m map[string]string) EndpointOption { return ResponseFields(m) }
 
 // Endpoint 声明一个基于 HTTP 的查询对象。
 func Endpoint(source, method, path string, opts ...EndpointOption) DataSetOption {
