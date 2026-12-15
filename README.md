@@ -157,6 +157,8 @@ erp, _ := ds.PostgresWithConn(ds.PostgresConn{
 
 ## 参数模型
 
+> 模板语法、占位符规则、分页参数配合与错误速查的完整说明见 [`docs/sql-template.md`](docs/sql-template.md)。
+
 **参数不需要声明。** SQL 里的 `:name` 会被自动发现，调用方传什么就绑什么：
 
 ```go
