@@ -9,10 +9,10 @@ import (
 // GET 查询把 query string 解析成业务参数：单值转字符串，同名重复 key 转数组，_limit 单独摘出来当行数上限。
 func TestQueryParamsFromURL(t *testing.T) {
 	q := url.Values{
-		"page":    {"2"},
+		"page":     {"2"},
 		"pageSize": {"3"},
-		"ids":     {"1", "2", "3"},
-		"_limit":  {"50"},
+		"ids":      {"1", "2", "3"},
+		"_limit":   {"50"},
 	}
 	params, limit := queryParamsFromURL(q, 1000)
 

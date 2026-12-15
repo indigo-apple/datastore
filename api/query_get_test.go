@@ -69,7 +69,7 @@ func TestQueryGetEndToEnd(t *testing.T) {
 	// _limit 截断
 	if code, out := c.do("GET", "/datasets/items/query?q=hello&_limit=1", ""); code != http.StatusOK {
 		t.Fatalf("GET query _limit = %d %v", code, out)
-	} else if out["count"].(float64) != 1 || out["truncated"] != true {
+	} else if len(out["rows"].([]any)) != 1 || out["truncated"] != true {
 		t.Fatalf("_limit 未生效: %v", out)
 	}
 	<-seen

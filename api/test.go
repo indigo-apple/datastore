@@ -33,7 +33,7 @@ func (h *handler) testSource(w http.ResponseWriter, r *http.Request) {
 	src, err := ds.BuildSource(spec)
 	if err != nil {
 		// 配置层面的错（字段缺失 / DSN 拼不出来）也是「测试失败」，用 200 让 UI 统一展示。
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		writeOK(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	defer src.Close()
@@ -51,28 +51,25 @@ func (h *handler) testSavedSource(w http.ResponseWriter, r *http.Request) {
 	h.pingAndReport(w, name, src)
 }
 
-// pingAndReport 执行 Ping 并按统一结构返回耗时与附加信息。
+// pingAndReport 执行 Ping 并按统一结构返回结果与附加信息。
 func (h *handler) pingAndReport(w http.ResponseWriter, name string, src ds.Source) {
 	out := map[string]any{"ok": true, "name": name, "type": src.Type(), "addr": describeOf(src)}
 
 	pinger, ok := src.(ds.Pinger)
 	if !ok {
 		out["detail"] = "该数据源类型未实现连通性自检，配置本身已通过校验"
-		writeJSON(w, http.StatusOK, out)
+		writeOK(w, http.StatusOK, out)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 
-	start := time.Now()
 	if err := pinger.Ping(ctx); err != nil {
 		out["ok"] = false
 		out["error"] = err.Error()
-		out["elapsed_ms"] = time.Since(start).Milliseconds()
-		writeJSON(w, http.StatusOK, out)
+		writeOK(w, http.StatusOK, out)
 		return
 	}
-	out["elapsed_ms"] = time.Since(start).Milliseconds()
 
 	switch s := src.(type) {
 	case interface {
@@ -86,7 +83,7 @@ func (h *handler) pingAndReport(w http.ResponseWriter, name string, src ds.Sourc
 			out["http_status"] = code
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeOK(w, http.StatusOK, out)
 }
 
 // describeOf 取脱敏连接描述（未实现则返回空串）。
@@ -121,11 +118,10 @@ func (h *handler) testDataSet(w http.ResponseWriter, r *http.Request) {
 		limit = maxTestRows
 	}
 
-	start := time.Now()
 	cur, err := h.eng.QuerySpec(r.Context(), req.DataSet, ds.Params(req.Params))
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": false, "error": err.Error(), "elapsed_ms": time.Since(start).Milliseconds(),
+		writeOK(w, http.StatusOK, map[string]any{
+			"ok": false, "error": err.Error(),
 		})
 		return
 	}
@@ -141,21 +137,19 @@ func (h *handler) testDataSet(w http.ResponseWriter, r *http.Request) {
 		rows = append(rows, cur.Row())
 	}
 	out := map[string]any{
-		"name":       req.DataSet.Name,
-		"columns":    cur.Columns(),
-		"rows":       rows,
-		"count":      len(rows),
-		"truncated":  truncated,
-		"elapsed_ms": time.Since(start).Milliseconds(),
+		"ok":        true,
+		"columns":   cur.Columns(),
+		"rows":      rows,
+		"count":     len(rows),
+		"truncated": truncated,
 	}
-	pagingFields(out, cur, len(rows))
+	pagingFields(out, cur)
 	if err := cur.Err(); err != nil {
 		// 已经拿到的行照旧返回，方便对着结果定位是哪一步出错。
 		out["ok"] = false
 		out["error"] = err.Error()
-		writeJSON(w, http.StatusOK, out)
+		writeOK(w, http.StatusOK, out)
 		return
 	}
-	out["ok"] = true
-	writeJSON(w, http.StatusOK, out)
+	writeOK(w, http.StatusOK, out)
 }

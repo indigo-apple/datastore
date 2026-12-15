@@ -48,10 +48,15 @@ func (c *client) do(method, path, body string) (int, map[string]any) {
 		c.t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	var out map[string]any
+	// 统一响应体 {"code":0,"message":"ok","data":...}：测试直接对 data 断言，
+	// 失败时 data 为 null，返回整个信封（含 code/message）。
+	var env map[string]any
 	dec := json.NewDecoder(resp.Body)
-	_ = dec.Decode(&out)
-	return resp.StatusCode, out
+	_ = dec.Decode(&env)
+	if d, ok := env["data"].(map[string]any); ok {
+		return resp.StatusCode, d
+	}
+	return resp.StatusCode, env
 }
 
 func specFor(stubURL string) string {
@@ -127,10 +132,10 @@ func TestConfigAPIEndToEnd(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("query = %d %v", code, out)
 	}
-	if out["count"].(float64) != 2 {
-		t.Fatalf("count = %v, want 2", out["count"])
-	}
 	rows := out["rows"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(rows))
+	}
 	first := rows[0].(map[string]any)
 	if first["id"] != "a" || first["name"] != "A" {
 		t.Fatalf("row = %v", first)
@@ -141,7 +146,7 @@ func TestConfigAPIEndToEnd(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("query limit = %d", code)
 	}
-	if out["count"].(float64) != 1 || out["truncated"] != true {
+	if len(out["rows"].([]any)) != 1 || out["truncated"] != true {
 		t.Fatalf("limit 未生效: %v", out)
 	}
 

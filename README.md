@@ -279,9 +279,32 @@ GET 查询的参数规则：
 curl "http://127.0.0.1:8099/datasets/rootCauseNotFilled/query?page=1&pageSize=3" -H "Authorization: Bearer $TOKEN"
 ```
 
-查询返回 `{"columns":[...],"rows":[{...}],"count":n,"truncated":false}`。
-错误统一为 `{"error":"...","kind":"bad_request"}`，状态码按错误分类映射
-（400 参数/配置、404 不存在、429 限流、502 源不可用、504 超时）。
+### 统一响应体
+
+所有接口（含错误）都返回同一个信封：
+
+```json
+{"code": 0, "message": "ok", "data": { ... }}
+{"code": 404, "message": "dataset 不存在: nope", "data": null}
+```
+
+- `code`：`0` 成功；失败时取 HTTP 状态码（400 参数/配置、404 不存在、429 限流、502 源不可用、504 超时），同时仍保留对应的 HTTP 状态码，便于 RESTful 客户端判断
+- `message`：成功为 `"ok"`，失败为可直接展示的错误信息
+- `data`：业务数据；失败时为 `null`
+
+查询成功的 `data`：
+
+```json
+{
+  "rows": [{...}],
+  "truncated": false,
+  "page": 1, "page_size": 20,
+  "total": 123, "total_pages": 7, "has_more": true
+}
+```
+
+分页字段（`page` / `page_size` / `total` / `total_pages` / `has_more`）只在数据集声明了 `paging` 时出现；
+不返回 `columns` / `count` / `elapsed_ms` / `limit` / `offset` 这类调试或内部细节——列名从 `rows[0]` 的键即可得到。
 
 浏览器跨域用 `api.WithCORS("*")`（或不带 cookie 的具体来源）。仓库里带了一个可直接跑的服务：
 

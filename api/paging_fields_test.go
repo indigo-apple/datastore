@@ -22,7 +22,7 @@ func (f fakePagedCursor) HasMore() bool        { return f.hasMore }
 // 列表响应要给出「当前页 / 页大小 / 总数」，与常见接口一致。
 func TestPagingFieldsStandardEnvelope(t *testing.T) {
 	out := map[string]any{}
-	pagingFields(out, fakePagedCursor{total: 23, hasTot: true, limit: 10, offset: 20, hasMore: false}, 3)
+	pagingFields(out, fakePagedCursor{total: 23, hasTot: true, limit: 10, offset: 20, hasMore: false})
 
 	if out["page"] != 3 {
 		t.Fatalf("page = %v, want 3", out["page"])
@@ -39,15 +39,19 @@ func TestPagingFieldsStandardEnvelope(t *testing.T) {
 	if out["has_more"] != false {
 		t.Fatalf("has_more = %v", out["has_more"])
 	}
-	if out["offset"] != 20 || out["limit"] != 10 {
-		t.Fatalf("offset/limit 应保留: %#v", out)
+	// 原始入参 limit / offset 属于内部细节，不出现在响应里
+	if _, ok := out["limit"]; ok {
+		t.Fatalf("响应不应暴露 limit: %#v", out)
+	}
+	if _, ok := out["offset"]; ok {
+		t.Fatalf("响应不应暴露 offset: %#v", out)
 	}
 }
 
 // count=none 时 total 为 null（而不是 0），且不编造 total_pages。
 func TestPagingFieldsNoCount(t *testing.T) {
 	out := map[string]any{}
-	pagingFields(out, fakePagedCursor{hasTot: false, limit: 10, offset: 0, hasMore: true}, 10)
+	pagingFields(out, fakePagedCursor{hasTot: false, limit: 10, offset: 0, hasMore: true})
 	if v, ok := out["total"]; !ok || v != nil {
 		t.Fatalf("total 应为 null, 实际 %#v", out["total"])
 	}
@@ -63,7 +67,7 @@ func TestPagingFieldsNoCount(t *testing.T) {
 func TestQueryResponseIncludesPageFields(t *testing.T) {
 	// 用分页信息直接序列化一次，确认 JSON 字段名与前端约定一致。
 	out := map[string]any{"rows": []any{}}
-	pagingFields(out, fakePagedCursor{total: 5, hasTot: true, limit: 2, offset: 2, hasMore: true}, 2)
+	pagingFields(out, fakePagedCursor{total: 5, hasTot: true, limit: 2, offset: 2, hasMore: true})
 	b, err := json.Marshal(out)
 	if err != nil {
 		t.Fatal(err)

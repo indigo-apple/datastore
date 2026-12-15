@@ -178,7 +178,7 @@ func New(eng *ds.Engine, opts ...Option) http.Handler {
 	mux.HandleFunc("DELETE /datasets/{name}/versions/{version}", h.deleteDataSetVersion)
 	if !c.noQuery {
 		mux.HandleFunc("POST /datasets/{name}/query", h.query)
-	mux.HandleFunc("GET /datasets/{name}/query", h.queryGet)
+		mux.HandleFunc("GET /datasets/{name}/query", h.queryGet)
 	}
 	return h.guard(mux)
 }
@@ -242,7 +242,7 @@ func (h *handler) persistOrFail(w http.ResponseWriter, err error) bool {
 // ============================ 查看 ============================
 
 func (h *handler) healthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": h.eng.Rev()})
+	writeOK(w, http.StatusOK, map[string]any{"ok": true, "rev": h.eng.Rev()})
 }
 
 func (h *handler) getConfig(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +253,7 @@ func (h *handler) getConfig(w http.ResponseWriter, r *http.Request) {
 	} else {
 		spec = h.eng.Export()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeOK(w, http.StatusOK, map[string]any{
 		"rev":      h.eng.Rev(),
 		"spec":     spec,
 		"snapshot": h.eng.Snapshot(),
@@ -387,14 +387,14 @@ func (h *handler) listSources(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sources": out})
+	writeOK(w, http.StatusOK, map[string]any{"sources": out})
 }
 
 func (h *handler) getSource(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	for _, s := range h.eng.Export().Sources {
 		if s.Name == name {
-			writeJSON(w, http.StatusOK, s)
+			writeOK(w, http.StatusOK, s)
 			return
 		}
 	}
@@ -460,14 +460,14 @@ func (h *handler) listDataSets(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"datasets": out})
+	writeOK(w, http.StatusOK, map[string]any{"datasets": out})
 }
 
 func (h *handler) getDataSet(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	for _, d := range h.eng.Export().DataSets {
 		if d.Name == name {
-			writeJSON(w, http.StatusOK, map[string]any{"spec": d, "info": h.infoOf(name)})
+			writeOK(w, http.StatusOK, map[string]any{"spec": d, "info": h.infoOf(name)})
 			return
 		}
 	}
@@ -557,7 +557,7 @@ func (h *handler) putConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "mode": mode.String()})
+	writeOK(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "mode": mode.String()})
 }
 
 func (h *handler) putSource(w http.ResponseWriter, r *http.Request) {
@@ -579,7 +579,7 @@ func (h *handler) putSource(w http.ResponseWriter, r *http.Request) {
 	if !h.persistOrFail(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name, "version": ver})
+	writeOK(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name, "version": ver})
 }
 
 func (h *handler) putDataSet(w http.ResponseWriter, r *http.Request) {
@@ -597,7 +597,7 @@ func (h *handler) putDataSet(w http.ResponseWriter, r *http.Request) {
 	if !h.persistOrFail(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name, "version": ver})
+	writeOK(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "name": spec.Name, "version": ver})
 }
 
 func (h *handler) deleteSource(w http.ResponseWriter, r *http.Request) {
@@ -612,7 +612,7 @@ func (h *handler) deleteSource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "removed": name})
+	writeOK(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "removed": name})
 }
 
 func (h *handler) deleteDataSet(w http.ResponseWriter, r *http.Request) {
@@ -627,7 +627,7 @@ func (h *handler) deleteDataSet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "removed": name})
+	writeOK(w, http.StatusOK, map[string]any{"ok": true, "rev": rev, "removed": name})
 }
 
 // ============================ 历史版本 ============================
@@ -675,7 +675,7 @@ func (h *handler) listVersions(w http.ResponseWriter, r *http.Request, kind stri
 	if metas == nil {
 		metas = []ds.VersionMeta{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeOK(w, http.StatusOK, map[string]any{
 		"name":     name,
 		"kind":     kind,
 		"versions": metas,
@@ -708,7 +708,7 @@ func (h *handler) getVersion(w http.ResponseWriter, r *http.Request, kind string
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeOK(w, http.StatusOK, map[string]any{
 		"name":       entry.Name,
 		"kind":       kind,
 		"version":    entry.Version,
@@ -753,7 +753,7 @@ func (h *handler) restoreSource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeOK(w, http.StatusOK, map[string]any{
 		"ok": true, "rev": rev, "name": name, "applied_version": v,
 	})
 }
@@ -788,7 +788,7 @@ func (h *handler) restoreDataSet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeOK(w, http.StatusOK, map[string]any{
 		"ok": true, "rev": rev, "name": name, "applied_version": v,
 	})
 }
@@ -823,7 +823,7 @@ func (h *handler) deleteVersion(w http.ResponseWriter, r *http.Request, kind str
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name, "removed_version": v})
+	writeOK(w, http.StatusOK, map[string]any{"ok": true, "name": name, "removed_version": v})
 }
 
 // ============================ 查询 ============================
@@ -892,7 +892,6 @@ func queryParamsFromURL(q url.Values, cap int) (map[string]any, int) {
 
 // runQuery 执行查询并写响应（POST / GET 两种入口共用）。
 func (h *handler) runQuery(w http.ResponseWriter, r *http.Request, name string, params map[string]any, limit int) {
-	start := time.Now()
 	cur, err := h.eng.Query(r.Context(), name, ds.Params(params))
 	if err != nil {
 		writeAPIErr(w, err)
@@ -913,20 +912,15 @@ func (h *handler) runQuery(w http.ResponseWriter, r *http.Request, name string, 
 		writeAPIErr(w, err)
 		return
 	}
-	out := map[string]any{
-		"name":       name,
-		"rev":        h.eng.Rev(),
-		"columns":    cur.Columns(),
-		"rows":       rows,
-		"count":      len(rows),
-		"truncated":  truncated,
-		"elapsed_ms": time.Since(start).Milliseconds(),
+	data := map[string]any{
+		"rows":      rows,
+		"truncated": truncated,
 	}
-	pagingFields(out, cur, len(rows))
-	writeJSON(w, http.StatusOK, out)
+	pagingFields(data, cur)
+	writeOK(w, http.StatusOK, data)
 }
 
-// pagingFields 把分页信息补进响应，对齐常见列表接口的「当前页 / 页大小 / 总数」：
+// pagingFields 把分页信息补进 data，对齐常见列表接口的「当前页 / 页大小 / 总数」：
 //
 //	page        当前页码，从 1 开始（由 offset/limit 推出）
 //	page_size   每页条数（= 本次生效的 limit）
@@ -934,9 +928,9 @@ func (h *handler) runQuery(w http.ResponseWriter, r *http.Request, name string, 
 //	total_pages 总页数（total 已知时才有）
 //	has_more    是否还有下一页
 //
-// limit / offset 也一并保留：它们是入参的原始语义，游标类前端直接用它做偏移。
-// 只有 dataset 声明了 paging 才会带上这些字段：limit>0 是「开了分页」的判据。
-func pagingFields(out map[string]any, cur interface{ Columns() []string }, rows int) {
+// 原始入参 limit / offset 属于内部细节，不对外暴露。
+// 只有 dataset 声明了 paging 才会带上这些字段。
+func pagingFields(out map[string]any, cur any) {
 	pc, ok := cur.(interface {
 		Total() (int64, bool)
 		Paging() (int, int)
@@ -953,8 +947,6 @@ func pagingFields(out map[string]any, cur interface{ Columns() []string }, rows 
 	if limit > 0 {
 		page = offset/limit + 1
 	}
-	out["limit"] = limit
-	out["offset"] = offset
 	out["page"] = page
 	out["page_size"] = limit
 	out["has_more"] = pc.HasMore()
@@ -1034,21 +1026,32 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = enc.Encode(v)
 }
 
+// 统一响应体：
+//
+//	成功 {"code":0,"message":"ok","data":...}
+//	失败 {"code":<HTTP 状态码>,"message":"错误信息","data":null}
+//
+// code 为 0 表示成功，非 0 即失败（取 HTTP 状态码，便于调用方分支处理）。
+func writeOK(w http.ResponseWriter, status int, data any) {
+	writeJSON(w, status, map[string]any{"code": 0, "message": "ok", "data": data})
+}
+
 func writeErr(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]any{"error": msg})
+	writeJSON(w, status, map[string]any{"code": status, "message": msg, "data": nil})
 }
 
 // writeAPIErr 把 SDK 错误映射成状态码。
 func writeAPIErr(w http.ResponseWriter, err error) {
-	status, kind := statusOf(err)
-	writeJSON(w, status, map[string]any{"error": err.Error(), "kind": kind})
+	status, _ := statusOf(err)
+	writeJSON(w, status, map[string]any{"code": status, "message": err.Error(), "data": nil})
 }
 
 // writeApplyErr 处理 Apply 失败：配置整体回滚，当前 rev 不变。
 func writeApplyErr(w http.ResponseWriter, err error, rev int64) {
-	status, kind := statusOf(err)
+	status, _ := statusOf(err)
 	writeJSON(w, status, map[string]any{
-		"error": err.Error(), "kind": kind, "rev": rev, "applied": false,
+		"code": status, "message": err.Error(),
+		"data": map[string]any{"rev": rev, "applied": false},
 	})
 }
 
