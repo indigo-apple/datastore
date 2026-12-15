@@ -32,7 +32,8 @@
 //	GET    /datasets/{name}/versions 历史版本列表
 //	GET    /datasets/{name}/versions/{version}  某个版本的正文
 //	POST   /datasets/{name}/versions/{version}/restore  回滚到该版本
-//	POST   /datasets/{name}/query    以给定参数执行查询，返回若干行
+//	POST   /datasets/{name}/query    以给定参数执行查询，返回若干行（body: {params:{...}, limit:100}）
+//	GET    /datasets/{name}/query    同上，参数走 query string（同名重复 key = 数组；_limit 覆盖返回行数上限）
 //
 // 列表检索参数（sources / datasets 通用）：
 //
@@ -177,6 +178,7 @@ func New(eng *ds.Engine, opts ...Option) http.Handler {
 	mux.HandleFunc("DELETE /datasets/{name}/versions/{version}", h.deleteDataSetVersion)
 	if !c.noQuery {
 		mux.HandleFunc("POST /datasets/{name}/query", h.query)
+	mux.HandleFunc("GET /datasets/{name}/query", h.queryGet)
 	}
 	return h.guard(mux)
 }
@@ -838,6 +840,58 @@ func (h *handler) query(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	h.runQuery(w, r, name, params, limit)
+}
+
+// queryGet 是查询的 GET 形式：业务参数走 query string。
+//
+//	GET /datasets/rootCauseNotFilled/query?page=1&pageSize=3
+//	GET /datasets/items/query?status=on&ids=1&ids=2      → ids 为数组（IN 列表）
+//
+// 规则：
+//   - 每个 query key 就是一个业务参数；同名重复 key 解析成数组
+//   - 值一律是字符串，声明了 int64/bool 的参数由引擎 Prepare 归一化
+//   - 保留参数 _limit（下划线开头）：只限制本次返回行数，不进业务参数，
+//     且不超过服务端 maxRows；不传就用服务端的 maxRows
+//   - 响应加 Cache-Control: no-store，避免浏览器/代理缓存查询结果
+func (h *handler) queryGet(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	params, limit := queryParamsFromURL(r.URL.Query(), h.cfg.maxRows)
+	w.Header().Set("Cache-Control", "no-store")
+	h.runQuery(w, r, name, params, limit)
+}
+
+// queryParamsFromURL 把 query string 解析成业务参数与行数上限。
+func queryParamsFromURL(q url.Values, cap int) (map[string]any, int) {
+	limit := cap
+	if v := strings.TrimSpace(q.Get("_limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = min(n, cap)
+		}
+	}
+	params := make(map[string]any, len(q))
+	for k, vs := range q {
+		if k == "_limit" {
+			continue
+		}
+		switch len(vs) {
+		case 0:
+			continue
+		case 1:
+			params[k] = vs[0]
+		default:
+			items := make([]any, 0, len(vs))
+			for _, v := range vs {
+				items = append(items, v)
+			}
+			params[k] = items
+		}
+	}
+	return params, limit
+}
+
+// runQuery 执行查询并写响应（POST / GET 两种入口共用）。
+func (h *handler) runQuery(w http.ResponseWriter, r *http.Request, name string, params map[string]any, limit int) {
 	start := time.Now()
 	cur, err := h.eng.Query(r.Context(), name, ds.Params(params))
 	if err != nil {

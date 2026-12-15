@@ -265,6 +265,19 @@ mux.Handle("/ds/", http.StripPrefix("/ds", api.New(eng,
 | PUT | `/datasets` | 新增/替换一个查询对象 |
 | DELETE | `/datasets/{name}` | 删除 |
 | POST | `/datasets/{name}/query` | 执行查询：body `{"params":{...},"limit":100}` |
+| GET | `/datasets/{name}/query` | 执行查询：参数走 query string（见下） |
+
+GET 查询的参数规则：
+
+- 每个 query key 就是一个业务参数，值都是字符串（声明为 int64/bool 的参数由引擎归一化）
+- 同名重复 key 解析成数组，用于 `IN` 列表：`?ids=1&ids=2&ids=3` → `:ids` 展成 `(?,?,?)`
+- 保留参数 `_limit=n`：只限制本次返回行数（不超过服务端 maxRows），不进业务参数
+- 分页参数按数据集声明传：`?page=2&pageSize=20`（取决于 `paging.limit_param` / `offset_param` / `page_param`）
+- 响应带 `Cache-Control: no-store`，避免浏览器/代理缓存查询结果
+
+```bash
+curl "http://127.0.0.1:8099/datasets/rootCauseNotFilled/query?page=1&pageSize=3" -H "Authorization: Bearer $TOKEN"
+```
 
 查询返回 `{"columns":[...],"rows":[{...}],"count":n,"truncated":false}`。
 错误统一为 `{"error":"...","kind":"bad_request"}`，状态码按错误分类映射
