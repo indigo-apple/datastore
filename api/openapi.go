@@ -190,6 +190,10 @@ func datasetOperation(d ds.DataSetSpec, info ds.DataSetInfo) map[string]any {
 		"parameters":  []any{},
 		"responses":   responses,
 		"description": desc,
+		// x-dataset-* 是给配置台 UI 用的扩展字段（OpenAPI 允许 x- 前缀的自定义字段）
+		"x-dataset-name":   d.Name,
+		"x-dataset-kind":   kind.String(),
+		"x-dataset-source": d.Source,
 	}
 
 	if kind == core.HTTPQuery {
