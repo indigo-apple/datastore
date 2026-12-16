@@ -349,6 +349,27 @@ mux.Handle("/ds/", http.StripPrefix("/ds", api.New(eng,
 | DELETE | `/datasets/{name}` | 删除 |
 | POST | `/datasets/{name}/query` | 执行查询：body `{"params":{...},"limit":100}` |
 | GET | `/datasets/{name}/query` | 执行查询：参数走 query string（见下） |
+| GET | `/openapi.json` | 按当前配置自动生成的 OpenAPI 3.0 文档（原始 JSON，不套信封） |
+| GET | `/docs` | 内嵌 Swagger UI 页面（从 unpkg 加载 swagger-ui-dist，直接读 `/openapi.json`） |
+
+### 自动生成的 API 文档（OpenAPI）
+
+不用手写维护文档：`GET /openapi.json` 会根据**当前生效的数据集配置**实时推导出一份 OpenAPI 3.0：
+
+- 每个数据集对应一个 `GET /datasets/{数据集名}/query` 端点，自动列出：
+  - 参数：`params` 里显式声明的（类型/必填/默认值/枚举/范围）+ SQL 模板里自动发现但未声明的占位符
+    + 分页参数（`limit_param`/`offset_param`/`page_param`，含默认值/上限）+ 排序白名单（`sort` 的 enum）
+    + 保留参数 `_limit`；
+  - 响应：`{code,message,data}` 信封 + `rows`（按 `columns` 的 kind 映射成 OpenAPI 类型）+ 分页字段
+    （`page` / `page_size` / `total` / `total_pages` / `has_more`）。
+- **http 类数据集是透传**，只给概要说明 + 透传响应描述，不展开参数与字段；声明了 `nest` 的数据集
+  行结构只描述为嵌套对象，不展开扁平列。
+- **缓存按引擎 `rev` 自动失效**：rev 不变直接返回上次生成的字节（响应头 `X-Doc-Cache: hit|miss`），
+  数据集/参数一改 rev 递增，下次请求自动重建。带 `ETag: "rev-N"`，`If-None-Match` 命中返回 304。
+- 文档里不含 SQL 原文、DSN、密钥；接口仍走统一 Bearer token 鉴权（`/docs` 页面的 Swagger UI
+  右上角 Authorize 填 token）。
+- 直接看 JSON：`curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8099/openapi.json`；
+  浏览器可开 `/docs`（Swagger UI 需要能访问 unpkg）。
 
 GET 查询的参数规则：
 

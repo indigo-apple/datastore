@@ -12,6 +12,8 @@
 // # 路由
 //
 //	GET    /healthz                  存活 + 当前配置版本
+//	GET    /openapi.json             按当前配置自动生成的 OpenAPI 3.0 文档（原始 JSON，不套信封）
+//	GET    /docs                     Swagger UI 页面（读取 /openapi.json）
 //	GET    /config                   当前配置（spec + snapshot + rev）
 //	PUT    /config?mode=merge|replace 整份应用配置（body 为 datastore.Spec 的 JSON）
 //	GET    /sources                  所有数据源（含 version / updated_at；可过滤）
@@ -153,6 +155,8 @@ func New(eng *ds.Engine, opts ...Option) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.healthz)
+	mux.HandleFunc("GET /openapi.json", h.openapi)
+	mux.HandleFunc("GET /docs", h.docsPage)
 	mux.HandleFunc("GET /config", h.getConfig)
 	mux.HandleFunc("PUT /config", h.putConfig)
 
@@ -186,6 +190,8 @@ func New(eng *ds.Engine, opts ...Option) http.Handler {
 type handler struct {
 	eng *ds.Engine
 	cfg *cfg
+	// docs 缓存按引擎 rev 生成的 OpenAPI 文档字节（见 openapi.go）。
+	docs docCache
 }
 
 // guard 做 CORS、鉴权与只读拦截。
