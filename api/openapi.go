@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -77,11 +78,30 @@ func (h *handler) openapiBytes() (body []byte, hit bool, err error) {
 	return b, false, nil
 }
 
-// docsPage 返回一个最小的 Swagger UI 页面。
-func (h *handler) docsPage(w http.ResponseWriter, _ *http.Request) {
+// docsPage 返回 Swagger UI 页面。
+//
+// 鉴权：token 可以从 query string 传入（?token=xxx），页面会把它注入到
+// 加载 openapi.json 的请求头与 Swagger UI 的 requestInterceptor 里，
+// 这样浏览器新标签直接打开 /docs 也不会 401，不用手动点 Authorize。
+func (h *handler) docsPage(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(docsHTML))
+	_, _ = w.Write([]byte(renderDocsHTML(token)))
+}
+
+// renderDocsHTML 把 token 安全地嵌进页面脚本（JSON 字符串字面量，防注入）。
+func renderDocsHTML(token string) string {
+	tokLit, _ := json.Marshal(token)
+	specURL := "openapi.json"
+	if token != "" {
+		specURL += "?token=" + url.QueryEscape(token)
+	}
+	specLit, _ := json.Marshal(specURL)
+	return fmt.Sprintf(docsHTML, tokLit, specLit)
 }
 
 const docsHTML = `<!doctype html>
@@ -96,17 +116,36 @@ const docsHTML = `<!doctype html>
 <div id="swagger-ui"></div>
 <p style="font-family:sans-serif;font-size:13px;padding:0 20px">
   文档由当前生效配置自动生成；Swagger UI 需要联网从 unpkg 加载。
-  直接查看原始规范：<a href="openapi.json">openapi.json</a>
+  直接查看原始规范：<a id="spec-link" href="openapi.json">openapi.json</a>
 </p>
 <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
 <script>
+var DS_TOKEN = %s;
+var DS_SPEC_URL = %s;
 window.onload = function () {
-  window.ui = SwaggerUIBundle({
-    url: 'openapi.json',
+  var link = document.getElementById('spec-link');
+  if (link) link.href = DS_SPEC_URL;
+  var opts = {
     dom_id: '#swagger-ui',
     deepLinking: true,
-    persistAuthorization: true
-  });
+    persistAuthorization: true,
+    requestInterceptor: function (req) {
+      if (DS_TOKEN) req.headers.Authorization = 'Bearer ' + DS_TOKEN;
+      return req;
+    }
+  };
+  fetch(DS_SPEC_URL, DS_TOKEN ? { headers: { Authorization: 'Bearer ' + DS_TOKEN } } : {})
+    .then(function (r) {
+      if (!r.ok) throw new Error('加载 openapi.json 失败: HTTP ' + r.status);
+      return r.json();
+    })
+    .then(function (spec) {
+      opts.spec = spec;
+      window.ui = SwaggerUIBundle(opts);
+    })
+    .catch(function (e) {
+      document.getElementById('swagger-ui').textContent = String(e);
+    });
 };
 </script>
 </body>

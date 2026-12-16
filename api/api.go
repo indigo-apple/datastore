@@ -203,7 +203,13 @@ func (h *handler) guard(next http.Handler) http.Handler {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if h.cfg.token != "" {
 			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(h.cfg.token)) != 1 {
+			ok := subtle.ConstantTimeCompare([]byte(got), []byte(h.cfg.token)) == 1
+			// 文档页是在浏览器新标签里直接打开的，带不了 Authorization 头；
+			// 只对 /docs 与 /openapi.json 的 GET 请求放行 ?token=xxx。
+			if !ok && r.Method == http.MethodGet && isDocPath(r.URL.Path) {
+				ok = subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(h.cfg.token)) == 1
+			}
+			if !ok {
 				writeErr(w, http.StatusUnauthorized, "缺少或错误的 token")
 				return
 			}
@@ -214,6 +220,12 @@ func (h *handler) guard(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// isDocPath 判断是否是文档类路径（允许用 ?token= 鉴权）。
+func isDocPath(p string) bool {
+	return p == "/docs" || p == "/openapi.json" ||
+		strings.HasSuffix(p, "/docs") || strings.HasSuffix(p, "/openapi.json")
 }
 
 // ============================ 持久化 ============================

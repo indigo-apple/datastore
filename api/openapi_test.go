@@ -205,13 +205,35 @@ func TestOpenAPIDoc(t *testing.T) {
 		t.Fatalf("未鉴权应 401，得到 %d", code)
 	}
 
-	// /docs 返回 HTML 页面
+	// /docs 返回 HTML 页面（带 Authorization 头）
 	code, page, hdrPage := rawGetDoc(t, srv.URL+"/docs", "s3cret", nil)
 	if code != http.StatusOK || !strings.HasPrefix(hdrPage.Get("Content-Type"), "text/html") {
 		t.Fatalf("/docs = %d ct=%q", code, hdrPage.Get("Content-Type"))
 	}
 	if !strings.Contains(string(page), "openapi.json") {
 		t.Fatal("/docs 页面未引用 openapi.json")
+	}
+
+	// 浏览器新标签直接打开：/docs?token=... 与 /openapi.json?token=... 免 Authorization 头
+	code, page2, _ := rawGetDoc(t, srv.URL+"/docs?token=s3cret", "", nil)
+	if code != http.StatusOK || !strings.Contains(string(page2), `"s3cret"`) {
+		t.Fatalf("/docs?token= 应 200 且内嵌 token: code=%d", code)
+	}
+	if !strings.Contains(string(page2), "requestInterceptor") {
+		t.Fatal("/docs 页面应注入 requestInterceptor 以带上 token")
+	}
+	code, _, _ = rawGetDoc(t, srv.URL+"/openapi.json?token=s3cret", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("/openapi.json?token= 应 200，得到 %d", code)
+	}
+	// 错误 token / 非文档路径 query token 不放行
+	code, _, _ = rawGetDoc(t, srv.URL+"/openapi.json?token=wrong", "", nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("错误 query token 应 401，得到 %d", code)
+	}
+	code, _, _ = rawGetDoc(t, srv.URL+"/datasets?token=s3cret", "", nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("非文档路径不接受 query token，应 401，得到 %d", code)
 	}
 }
 
