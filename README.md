@@ -333,6 +333,40 @@ mux.Handle("/ds/", http.StripPrefix("/ds", api.New(eng,
 )))
 ```
 
+### 挂到 Gin 项目（可选包 `ginapi`）
+
+宿主项目是 Gin 时不用自己改写路由，用 `ginapi` 整棵子树挂载（`api.New` 的 handler 原样复用，
+鉴权/CORS/只读/统一信封/OpenAPI 文档都不变）：
+
+```go
+import (
+    ds "github.com/indigo-apple/datastore"
+    "github.com/indigo-apple/datastore/api"
+    "github.com/indigo-apple/datastore/ginapi"
+)
+
+mod := ginapi.New(eng, ginapi.Config{
+    Enabled:         true,   // 总开关：false 时 Mount/Start 都是 no-op
+    Prefix:          "/ds",  // 默认 /ds；不能是 "/"（会吞掉宿主全部路由）
+    RegisterRoutes:  true,   // 开关 1：把 /ds/* 注册到宿主 gin 路由
+    StartHTTPServer: false,  // 开关 2：另起独立 HTTP server（与 gin 二选一或都要）
+    Addr:            ":8099",
+}, api.WithToken(os.Getenv("DS_TOKEN")))
+
+mod.Mount(r)                    // RegisterRoutes=false 时不注册任何路由
+if err := mod.Start(); err != nil { // StartHTTPServer=false 时返回 nil
+    log.Fatal(err)
+}
+defer mod.Shutdown(context.Background())
+```
+
+- 挂载方式：`r.Any(prefix, wrap)` + `r.Any(prefix+"/*path", wrap)`，内部 `http.StripPrefix` 掉前缀后
+  交给 `api.New` 的 `http.ServeMux`。不要逐条路由改写成 Gin 风格注册——Gin 不允许静态段与 `:param`
+  同级（如 `POST /sources/test` 与 `POST /sources/:name/test` 会冲突）。
+- 访问路径：`/ds/healthz`、`/ds/config`、`/ds/datasets/{name}/query`、`/ds/openapi.json`、`/ds/docs`。
+- `mod.Handler()` 可拿到底层 `http.Handler`（宿主想自己接管挂载时用）；`mod.Addr()` 返回独立 server
+  实际监听地址（`Addr: "127.0.0.1:0"` 时可用于测试）。
+
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | GET | `/healthz` | 存活 + 当前 rev |
