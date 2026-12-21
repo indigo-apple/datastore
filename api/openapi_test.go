@@ -213,6 +213,10 @@ func TestOpenAPIDoc(t *testing.T) {
 	if !strings.Contains(string(page), "openapi.json") {
 		t.Fatal("/docs 页面未引用 openapi.json")
 	}
+	// Swagger UI 的 Try it out 必须跟着挂载前缀走：页面要把从 location 反推的 <base> 写进 spec.servers
+	if !strings.Contains(string(page), "spec.servers") || !strings.Contains(string(page), "DS_BASE") {
+		t.Fatal("/docs 页面应把 DS_BASE（挂载前缀）注入 spec.servers，否则 Try it out 会丢掉前缀")
+	}
 
 	// 浏览器新标签直接打开：/docs?token=... 与 /openapi.json?token=... 免 Authorization 头
 	code, page2, _ := rawGetDoc(t, srv.URL+"/docs?token=s3cret", "", nil)

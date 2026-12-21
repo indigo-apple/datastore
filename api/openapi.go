@@ -122,6 +122,14 @@ const docsHTML = `<!doctype html>
 <script>
 var DS_TOKEN = %s;
 var DS_SPEC_URL = %s;
+// 服务根路径：文档页挂在 <base>/docs，<base> 可能带挂载/反代前缀（如 /backends/api/v1）。
+// 不显式给 servers 时 Swagger UI 的 Try it out 会打到站点根（前缀被丢掉），
+// 所以从当前页面 URL 反推 <base> 并注入 spec.servers。
+var DS_BASE = (function () {
+  var p = location.pathname.replace(/\/docs(\/.*)?$/, '');
+  if (p === location.pathname) p = location.pathname.replace(/\/[^\/]*$/, '');
+  return location.origin + p;
+})();
 window.onload = function () {
   var link = document.getElementById('spec-link');
   if (link) link.href = DS_SPEC_URL;
@@ -140,6 +148,7 @@ window.onload = function () {
       return r.json();
     })
     .then(function (spec) {
+      spec.servers = [{ url: DS_BASE }];
       opts.spec = spec;
       window.ui = SwaggerUIBundle(opts);
     })
