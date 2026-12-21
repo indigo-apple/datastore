@@ -444,6 +444,22 @@ curl "http://127.0.0.1:8099/datasets/rootCauseNotFilled/query?page=1&pageSize=3"
 分页字段（`page` / `page_size` / `total` / `total_pages` / `has_more`）只在数据集声明了 `paging` 时出现；
 不返回 `columns` / `count` / `elapsed_ms` / `limit` / `offset` 这类调试或内部细节——列名从 `rows[0]` 的键即可得到。
 
+### 自定义分页输出字段名（`output_names`）
+
+上游/调用方的命名习惯不同（驼峰、`totalCount` 之类）时，用数据集上的 `output_names` 改响应 JSON 里的键名，
+**入参名不变**：
+
+```json
+"output_names": {"page": "pageNum", "page_size": "pageSize", "total": "totalCount",
+                 "total_pages": "totalPages", "has_more": "hasMore"}
+```
+
+- 支持改名的字段：`page` / `page_size` / `total` / `total_pages` / `has_more`（没列的保持默认名）。
+- 例：把 `page_size` 改成 `pageSize` 后，响应变成 `{"rows":[...],"pageNum":1,"pageSize":20,"totalCount":123}`。
+- `rows` / `truncated` 不能改名；目标名不能重复、不能占用其它分页默认名（校验直接 400）。
+- 代码里等价写法：`ds.OutputNames(map[string]string{"page_size": "pageSize"})` 作为 `ds.WithDataSet` 的选项。
+- OpenAPI 文档的响应 schema 会跟着改名；配置台 UI 在数据集编辑 →「分页」Tab 底部「响应分页字段名」三个输入框。
+
 浏览器跨域用 `api.WithCORS("*")`（或不带 cookie 的具体来源）。仓库里带了一个可直接跑的服务：
 
 ```bash

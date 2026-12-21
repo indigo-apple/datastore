@@ -160,6 +160,7 @@ func (h *handler) testDataSet(w http.ResponseWriter, r *http.Request) {
 			out[k] = v
 		}
 	}
+	renameOutputFields(out, req.DataSet.OutputNames)
 	if err := cur.Err(); err != nil {
 		// 已经拿到的行照旧返回，方便对着结果定位是哪一步出错。
 		out["ok"] = false

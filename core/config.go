@@ -148,6 +148,53 @@ type DataSetSpec struct {
 	// Paging 声明 SQL 分页与总数统计（仅 sql 类 dataset）。
 	// 留空 = 不分页、不统计，行为与旧版一致。
 	Paging *PagingSpec `json:"paging,omitempty"`
+
+	// OutputNames 重命名查询响应 data 里的分页字段（默认 page / page_size / total /
+	// total_pages / has_more），适配驼峰或别的命名习惯。
+	//   {"page": "pageNum", "page_size": "pageSize", "total": "totalCount"}
+	OutputNames map[string]string `json:"output_names,omitempty"`
+}
+
+// OutputFieldKeys 是可以用 output_names 重命名的响应字段（规范名）。
+// 未在 map 里出现的字段保持默认名。
+var OutputFieldKeys = []string{"page", "page_size", "total", "total_pages", "has_more"}
+
+// 输出字段里不允许被改名占用的保留键（信封与行数组）。
+var outputReservedKeys = map[string]bool{
+	"rows": true, "truncated": true, "code": true, "message": true, "data": true,
+}
+
+// ValidateOutputNames 校验 output_names：键必须是支持的分页字段，值非空、不重复、不与保留键冲突。
+func ValidateOutputNames(name string, m map[string]string) error {
+	if len(m) == 0 {
+		return nil
+	}
+	allowed := map[string]bool{}
+	for _, k := range OutputFieldKeys {
+		allowed[k] = true
+	}
+	seen := map[string]string{}
+	for k, v := range m {
+		if !allowed[k] {
+			return ErrfWrap(ErrConfig, "spec", name, "", "output_names 不支持的字段 %q（只支持 %s）",
+				k, strings.Join(OutputFieldKeys, " / "))
+		}
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return ErrfWrap(ErrConfig, "spec", name, "", "output_names[%s] 不能为空", k)
+		}
+		if outputReservedKeys[v] {
+			return ErrfWrap(ErrConfig, "spec", name, "", "output_names[%s] 不能用保留字段名 %q", k, v)
+		}
+		if allowed[v] && v != k {
+			return ErrfWrap(ErrConfig, "spec", name, "", "output_names[%s] 与默认字段 %q 冲突", k, v)
+		}
+		if prev, dup := seen[v]; dup {
+			return ErrfWrap(ErrConfig, "spec", name, "", "output_names 里 %s 和 %s 都改名成了 %q", prev, k, v)
+		}
+		seen[v] = k
+	}
+	return nil
 }
 
 // PagingSpec 描述 SQL 分页与总数统计。
@@ -368,6 +415,9 @@ func (d DataSetSpec) Validate() error {
 		return err
 	}
 	if err := d.Nest.Validate(d.Name, flatColumnNames(d)); err != nil {
+		return err
+	}
+	if err := ValidateOutputNames(d.Name, d.OutputNames); err != nil {
 		return err
 	}
 	return nil

@@ -82,3 +82,51 @@ func TestQueryResponseIncludesPageFields(t *testing.T) {
 		}
 	}
 }
+
+// output_names 可以把分页字段改成自定义名字（驼峰等）。
+func TestRenameOutputFields(t *testing.T) {
+	out := map[string]any{"rows": []any{}, "truncated": false}
+	pagingFields(out, fakePagedCursor{total: 23, hasTot: true, limit: 10, offset: 20, hasMore: true})
+	renameOutputFields(out, map[string]string{
+		"page":        "pageNum",
+		"page_size":   "pageSize",
+		"total":       "totalCount",
+		"total_pages": "totalPages",
+	})
+
+	for _, old := range []string{"page", "page_size", "total", "total_pages"} {
+		if _, ok := out[old]; ok {
+			t.Fatalf("规范字段 %s 改名后不应保留: %#v", old, out)
+		}
+	}
+	if out["pageNum"] != 3 {
+		t.Fatalf("pageNum = %v, want 3", out["pageNum"])
+	}
+	if out["pageSize"] != 10 {
+		t.Fatalf("pageSize = %v", out["pageSize"])
+	}
+	if out["totalCount"] != int64(23) {
+		t.Fatalf("totalCount = %v", out["totalCount"])
+	}
+	if out["totalPages"] != int64(3) {
+		t.Fatalf("totalPages = %v", out["totalPages"])
+	}
+	// 没列出的字段保持默认名；rows / truncated 不受影响
+	if _, ok := out["has_more"]; !ok {
+		t.Fatalf("未改名的 has_more 应保留: %#v", out)
+	}
+	if _, ok := out["rows"]; !ok {
+		t.Fatalf("rows 不应被改名: %#v", out)
+	}
+}
+
+// 空映射 / 同名映射都是 no-op。
+func TestRenameOutputFieldsNoop(t *testing.T) {
+	out := map[string]any{"rows": []any{}}
+	pagingFields(out, fakePagedCursor{total: 5, hasTot: true, limit: 2, offset: 0})
+	renameOutputFields(out, nil)
+	renameOutputFields(out, map[string]string{"page": "page", "page_size": ""})
+	if out["page"] != 1 || out["page_size"] != 2 {
+		t.Fatalf("no-op 改名改动了字段: %#v", out)
+	}
+}

@@ -310,3 +310,41 @@ func TestStructuredMySQLSource(t *testing.T) {
 		t.Fatalf("WithSecrets 未返回原密码: %q", raw.Password)
 	}
 }
+
+// output_names 要能经 Spec 往返（应用 → 导出不丢），并且引擎能查到。
+func TestOutputNamesSpecRoundTrip(t *testing.T) {
+	raw := `{
+  "sources": [{"name": "erp", "type": "mysql", "dsn": "u:p@tcp(127.0.0.1:3306)/db"}],
+  "datasets": [{
+    "name": "orders", "source": "erp",
+    "sql": "SELECT id FROM orders",
+    "columns": [{"name": "id", "kind": "int64"}],
+    "paging": {"mode": "auto", "count": "auto"},
+    "output_names": {"page": "pageNum", "page_size": "pageSize", "total": "totalCount", "total_pages": "totalPages"}
+  }]
+}`
+	spec, err := ParseSpec([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseSpec: %v", err)
+	}
+	eng, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if _, err := eng.ApplySpec(spec, ApplyReplace); err != nil {
+		t.Fatalf("ApplySpec: %v", err)
+	}
+	names := eng.OutputNames("orders")
+	if names["page"] != "pageNum" || names["page_size"] != "pageSize" || names["total"] != "totalCount" {
+		t.Fatalf("引擎 OutputNames 不对: %#v", names)
+	}
+	out := eng.Export()
+	if len(out.DataSets) != 1 || out.DataSets[0].OutputNames["total_pages"] != "totalPages" {
+		t.Fatalf("Export 丢了 output_names: %#v", out.DataSets)
+	}
+	// 未配置 output_names 的数据集返回 nil
+	if got := eng.OutputNames("nope"); got != nil {
+		t.Fatalf("不存在的数据集应返回 nil: %#v", got)
+	}
+}

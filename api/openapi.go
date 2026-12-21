@@ -478,14 +478,20 @@ func sqlDataSchema(d ds.DataSetSpec) map[string]any {
 		"truncated": map[string]any{"type": "boolean", "description": "是否因为返回行数上限被截断"},
 	}
 	if pagingEnabled(d) {
-		props["page"] = map[string]any{"type": "integer", "description": "当前页码（从 1 开始）"}
-		props["page_size"] = map[string]any{"type": "integer", "description": "每页条数"}
-		props["has_more"] = map[string]any{"type": "boolean"}
+		on := func(canonical string) string {
+			if v := strings.TrimSpace(d.OutputNames[canonical]); v != "" {
+				return v
+			}
+			return canonical
+		}
+		props[on("page")] = map[string]any{"type": "integer", "description": "当前页码（从 1 开始）"}
+		props[on("page_size")] = map[string]any{"type": "integer", "description": "每页条数"}
+		props[on("has_more")] = map[string]any{"type": "boolean"}
 		if strings.ToLower(d.Paging.Count) == "none" || strings.ToLower(d.Paging.Count) == "" {
-			props["total"] = map[string]any{"type": "integer", "nullable": true, "description": "未开启总数统计时为 null"}
+			props[on("total")] = map[string]any{"type": "integer", "nullable": true, "description": "未开启总数统计时为 null"}
 		} else {
-			props["total"] = map[string]any{"type": "integer"}
-			props["total_pages"] = map[string]any{"type": "integer"}
+			props[on("total")] = map[string]any{"type": "integer"}
+			props[on("total_pages")] = map[string]any{"type": "integer"}
 		}
 	}
 	return map[string]any{

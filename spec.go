@@ -260,6 +260,9 @@ func optionsFromSpec(d DataSetSpec) ([]DataSetOption, error) {
 		}
 		opts = append(opts, WithPaging(pg))
 	}
+	if len(d.OutputNames) > 0 {
+		opts = append(opts, OutputNames(d.OutputNames))
+	}
 	return opts, nil
 }
 

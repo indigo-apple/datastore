@@ -270,6 +270,24 @@ func (e *Engine) Query(ctx context.Context, name string, p Params) (Cursor, erro
 	}, nil
 }
 
+// OutputNames 返回某个数据集的分页输出字段重命名表（规范名 → 自定义名）。
+// 未配置时返回 nil；调用方据此把响应里的 page / page_size / total 等改名。
+func (e *Engine) OutputNames(name string) map[string]string {
+	rt := e.cur.Load()
+	if rt == nil {
+		return nil
+	}
+	d, ok := rt.sets[name]
+	if !ok || len(d.OutputNames) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(d.OutputNames))
+	for k, v := range d.OutputNames {
+		out[k] = v
+	}
+	return out
+}
+
 // SourceDriver 返回已注册数据源的驱动（「测试已保存的数据源」等只读用途）。
 func (e *Engine) SourceDriver(name string) (Source, bool) {
 	rt := e.cur.Load()

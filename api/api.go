@@ -952,7 +952,25 @@ func (h *handler) runQuery(w http.ResponseWriter, r *http.Request, name string, 
 			data[k] = v
 		}
 	}
+	// 数据集若配了 output_names，最后统一改成分页字段的自定义名字（如 pageSize / totalCount）。
+	renameOutputFields(data, h.eng.OutputNames(name))
 	writeOK(w, http.StatusOK, data)
+}
+
+// renameOutputFields 按 output_names 把 data 里的规范分页字段改成自定义名。
+// names 为空时不做任何事；只动 names 里列出的键，其余字段原样保留。
+func renameOutputFields(data map[string]any, names map[string]string) {
+	for canonical, custom := range names {
+		if custom == "" || custom == canonical {
+			continue
+		}
+		v, ok := data[canonical]
+		if !ok {
+			continue
+		}
+		delete(data, canonical)
+		data[custom] = v
+	}
 }
 
 // pagingFields 把分页信息补进 data，对齐常见列表接口的「当前页 / 页大小 / 总数」：

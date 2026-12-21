@@ -58,6 +58,26 @@ func ResponseFields(m map[string]string) EndpointOption {
 	}
 }
 
+// OutputNames 重命名查询响应 data 里的分页字段（规范名 → 自定义名）。
+// 支持 page / page_size / total / total_pages / has_more，例：
+//
+//	ds.OutputNames(map[string]string{"page_size": "pageSize", "total": "totalCount"})
+func OutputNames(m map[string]string) DataSetOption {
+	return dsOptFunc(func(d *core.DataSet) error {
+		if len(m) == 0 {
+			return nil
+		}
+		if err := core.ValidateOutputNames(d.Name, m); err != nil {
+			return err
+		}
+		d.OutputNames = make(map[string]string, len(m))
+		for k, v := range m {
+			d.OutputNames[k] = strings.TrimSpace(v)
+		}
+		return nil
+	})
+}
+
 // RawResponse 开启「透传响应」：HTTP 查询直接把上游 JSON 响应体作为结果的 data 返回，
 // 不按 records_path 打散成行、不需要 columns。参数照常走 query_tpl / pass_through_query。
 func RawResponse() EndpointOption {

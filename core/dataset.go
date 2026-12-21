@@ -61,6 +61,8 @@ type DataSet struct {
 	Nest *NestSpec
 	// Paging 非零时，SQL 查询带分页与总数统计（见 sqlpaging.go）。
 	Paging SQLPaging
+	// OutputNames 重命名查询响应里的分页字段（规范名 → 自定义输出名）；为空用默认名。
+	OutputNames map[string]string
 }
 
 // NewDataSet 构造一个带默认值的 DataSet。
@@ -425,6 +427,12 @@ func (d *DataSet) Spec() DataSetSpec {
 	}
 	out.Nest = d.Nest
 	out.Paging = d.Paging.Spec()
+	if len(d.OutputNames) > 0 {
+		out.OutputNames = make(map[string]string, len(d.OutputNames))
+		for k, v := range d.OutputNames {
+			out.OutputNames[k] = v
+		}
+	}
 	names := make([]string, 0, len(d.Decls))
 	for n := range d.Decls {
 		names = append(names, n)

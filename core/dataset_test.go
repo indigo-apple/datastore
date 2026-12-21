@@ -182,3 +182,23 @@ func TestPagerSpecRoundTrip(t *testing.T) {
 }
 
 func ptrF(f float64) *float64 { return &f }
+
+// output_names 只允许已知的分页字段，值不能重复、不能占保留键。
+func TestValidateOutputNames(t *testing.T) {
+	ok := map[string]string{"page": "pageNum", "page_size": "pageSize", "total": "totalCount"}
+	if err := ValidateOutputNames("d", ok); err != nil {
+		t.Fatalf("合法映射被拒: %v", err)
+	}
+	cases := []map[string]string{
+		{"foo": "bar"},    // 不支持的字段
+		{"page": ""},      // 空目标名
+		{"page": "rows"},  // 保留键
+		{"page": "total"}, // 与默认字段冲突
+		{"page_size": "pageSize", "total": "pageSize"}, // 目标名重复
+	}
+	for i, m := range cases {
+		if err := ValidateOutputNames("d", m); err == nil {
+			t.Fatalf("用例 %d 应报错: %v", i, m)
+		}
+	}
+}
