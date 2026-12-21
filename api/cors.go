@@ -44,7 +44,13 @@ func (c *corsRule) apply(w http.ResponseWriter, r *http.Request) (handled bool) 
 		w.Header().Add("Vary", "Origin")
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+	// 允许自定义请求头（SDK 被封装后前端会用 X-Api-Key / X-Tenant-Id 之类做鉴权）：
+	// 预检时浏览器会带 Access-Control-Request-Headers，原样回显即可；没有预检时给默认集合。
+	if hdrs := strings.TrimSpace(r.Header.Get("Access-Control-Request-Headers")); hdrs != "" {
+		w.Header().Set("Access-Control-Allow-Headers", hdrs)
+	} else {
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+	}
 	w.Header().Set("Access-Control-Max-Age", "600")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)

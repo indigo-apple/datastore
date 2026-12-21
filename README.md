@@ -460,7 +460,10 @@ curl "http://127.0.0.1:8099/datasets/rootCauseNotFilled/query?page=1&pageSize=3"
 - 代码里等价写法：`ds.OutputNames(map[string]string{"page_size": "pageSize"})` 作为 `ds.WithDataSet` 的选项。
 - OpenAPI 文档的响应 schema 会跟着改名；配置台 UI 在数据集编辑 →「分页」Tab 底部「响应分页字段名」三个输入框。
 
-浏览器跨域用 `api.WithCORS("*")`（或不带 cookie 的具体来源）。仓库里带了一个可直接跑的服务：
+浏览器跨域用 `api.WithCORS("*")`（或不带 cookie 的具体来源）。CORS 预检会**原样回显**
+`Access-Control-Request-Headers`，所以前端配自定义头（`X-Api-Key`、`X-Tenant-Id` 之类）也能过。
+`/docs` 还接受 `?hdrs=<base64url(JSON)>`，把自定义头注入到页面里 `openapi.json` 请求与 Swagger UI 的 Try it out
+（新标签页带不了请求头，只能走 query）。仓库里带了一个可直接跑的服务：
 
 ```bash
 go run ./cmd/datastore-server -addr :8099 -cors '*'          # 空配置启动

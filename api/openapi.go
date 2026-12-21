@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -84,24 +85,61 @@ func (h *handler) openapiBytes() (body []byte, hit bool, err error) {
 // 加载 openapi.json 的请求头与 Swagger UI 的 requestInterceptor 里，
 // 这样浏览器新标签直接打开 /docs 也不会 401，不用手动点 Authorize。
 func (h *handler) docsPage(w http.ResponseWriter, r *http.Request) {
-	token := r.URL.Query().Get("token")
+	q := r.URL.Query()
+	token := q.Get("token")
 	if token == "" {
 		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	}
+	// 自定义请求头：SDK 被业务服务封装后常有自己的鉴权体系，UI 连接里配的头由 hdrs
+	// （base64url(JSON)）带进来，页面再注入到 fetch openapi.json 与 Swagger 的 Try it out。
+	headers := decodeHeadersParam(q.Get("hdrs"))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(renderDocsHTML(token)))
+	_, _ = w.Write([]byte(renderDocsHTML(token, headers)))
 }
 
-// renderDocsHTML 把 token 安全地嵌进页面脚本（JSON 字符串字面量，防注入）。
-func renderDocsHTML(token string) string {
+// decodeHeadersParam 解开 docs 页面的 ?hdrs=（base64url 的 JSON 对象）。
+// 解不开就当没配，不让页面挂掉；名字为空或数量离谱的直接丢掉。
+func decodeHeadersParam(raw string) map[string]string {
+	out := map[string]string{}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return out
+	}
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
+	if err != nil {
+		return out
+	}
+	var m map[string]string
+	if err := json.Unmarshal(b, &m); err != nil {
+		return out
+	}
+	for k, v := range m {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.ContainsAny(k, "\r\n") {
+			continue
+		}
+		if len(out) >= 20 {
+			break
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// renderDocsHTML 把 token / 自定义请求头安全地嵌进页面脚本（JSON 字面量，防注入）。
+func renderDocsHTML(token string, headers map[string]string) string {
 	tokLit, _ := json.Marshal(token)
 	specURL := "openapi.json"
 	if token != "" {
 		specURL += "?token=" + url.QueryEscape(token)
 	}
 	specLit, _ := json.Marshal(specURL)
-	return fmt.Sprintf(docsHTML, tokLit, specLit)
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	hdrLit, _ := json.Marshal(headers)
+	return fmt.Sprintf(docsHTML, tokLit, specLit, hdrLit)
 }
 
 const docsHTML = `<!doctype html>
@@ -122,6 +160,19 @@ const docsHTML = `<!doctype html>
 <script>
 var DS_TOKEN = %s;
 var DS_SPEC_URL = %s;
+// 连接时配置的自定义请求头（由 ?hdrs= 带进来）：fetch 规范与 Swagger 的 Try it out 都要带。
+var DS_HDRS = %s;
+function dsHasHeader(h, name) {
+  for (var k in h) if (k.toLowerCase() === name) return true;
+  return false;
+}
+function dsWithHeaders(base) {
+  var h = {};
+  for (var k in DS_HDRS) h[k] = DS_HDRS[k];
+  for (var b in (base || {})) h[b] = base[b];
+  if (DS_TOKEN && !dsHasHeader(h, 'authorization')) h.Authorization = 'Bearer ' + DS_TOKEN;
+  return h;
+}
 // 服务根路径：文档页挂在 <base>/docs，<base> 可能带挂载/反代前缀（如 /backends/api/v1）。
 // 不显式给 servers 时 Swagger UI 的 Try it out 会打到站点根（前缀被丢掉），
 // 所以从当前页面 URL 反推 <base> 并注入 spec.servers。
@@ -138,11 +189,12 @@ window.onload = function () {
     deepLinking: true,
     persistAuthorization: true,
     requestInterceptor: function (req) {
-      if (DS_TOKEN) req.headers.Authorization = 'Bearer ' + DS_TOKEN;
+      var h = dsWithHeaders(req.headers || {});
+      for (var k in h) req.headers[k] = h[k];
       return req;
     }
   };
-  fetch(DS_SPEC_URL, DS_TOKEN ? { headers: { Authorization: 'Bearer ' + DS_TOKEN } } : {})
+  fetch(DS_SPEC_URL, { headers: dsWithHeaders({}) })
     .then(function (r) {
       if (!r.ok) throw new Error('加载 openapi.json 失败: HTTP ' + r.status);
       return r.json();
